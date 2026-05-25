@@ -1,0 +1,267 @@
+"""End-to-end tests driving the real pipeline modules with stubbed I/O.
+
+Unlike test_bucket_rebalancing.py (which tests the pure planner), these exercise
+the actual ``AspectBucketing``, ``AspectBatchSorting`` and
+``InlineAspectBatchSorting`` classes through their real ``start`` / ``get_item``
+code paths -- counting, planning, rung override, tag emission, and the sorter's
+drop/repeat handling -- without images, VAE or CUDA. Pipeline I/O is faked by
+overriding the three base accessors.
+
+Run with pytest or directly: ``python tests/test_bucket_rebalancing_e2e.py``.
+"""
+
+import contextlib
+import io
+from collections import Counter
+from random import Random
+
+from mgds.pipelineModules.AspectBatchSorting import AspectBatchSorting
+from mgds.pipelineModules.AspectBucketing import AspectBucketing
+from mgds.pipelineModules.InlineAspectBatchSorting import InlineAspectBatchSorting
+from mgds.util.bucketRebalancing import BucketTier
+
+QUANT = 64
+BATCH = 4
+
+
+def _store(resolutions, budget="512"):
+    """Build a fake previous-module store: one value per item, per input name."""
+    n = len(resolutions)
+    return {
+        "original_resolution": list(resolutions),
+        "settings.target_resolution": [budget] * n,
+        "settings.target_frames": ["1"] * n,
+        "concept.enable_override": [False] * n,
+        # start() parses every override value to collect possible resolutions even
+        # when disabled, so use a valid (no-op) budget rather than an empty string.
+        "concept.resolution_override": [budget] * n,
+    }
+
+
+def _make_bucketing(store, tiers):
+    module = AspectBucketing(
+        quantization=QUANT,
+        resolution_in_name="original_resolution",
+        target_resolution_in_name="settings.target_resolution",
+        enable_target_resolutions_override_in_name="concept.enable_override",
+        target_resolutions_override_in_name="concept.resolution_override",
+        target_frames_in_name="settings.target_frames",
+        frame_dim_enabled=False,
+        bucket_aspect_tolerance=0.0,
+        scale_resolution_out_name="scale_resolution",
+        crop_resolution_out_name="crop_resolution",
+        possible_resolutions_out_name="possible_resolutions",
+        batch_size=BATCH,
+        min_bucket_tiers=tiers,
+        keep_out_name="bucket_keep",
+        repeat_out_name="bucket_repeat",
+    )
+    _patch_io(module, store)
+    return module
+
+
+def _patch_io(module, store):
+    module._store = store
+
+    def get_previous_length(name):
+        return len(store[name])
+
+    def get_previous_item(variation, name, index):
+        return store[name][index]
+
+    def get_rand(variation, index=-1):
+        return Random(hash((variation, index)))
+
+    module._get_previous_length = get_previous_length
+    module._get_previous_item = get_previous_item
+    module._get_rand = get_rand
+
+
+def _run_bucketing(store, tiers, capture=False):
+    """start() + get_item() for every item. Returns per-item dicts and stdout."""
+    module = _make_bucketing(store, tiers)
+    buf = io.StringIO()
+    ctx = contextlib.redirect_stdout(buf) if capture else contextlib.nullcontext()
+    with ctx:
+        module.start(0)
+    items = [module.get_item(0, i) for i in range(len(store["original_resolution"]))]
+    return module, items, buf.getvalue()
+
+
+def _run_sorter_random_access(items, tiers_present=True):
+    """Drive AspectBatchSorting over the AspectBucketing outputs; return index_list."""
+    sorter_store = {
+        "crop_resolution": [it["crop_resolution"] for it in items],
+        "bucket_keep": [it["bucket_keep"] for it in items],
+        "bucket_repeat": [it["bucket_repeat"] for it in items],
+    }
+    sorter = AspectBatchSorting(
+        resolution_in_name="crop_resolution",
+        names=[],
+        batch_size=BATCH,
+        keep_in_name="bucket_keep" if tiers_present else None,
+        repeat_in_name="bucket_repeat" if tiers_present else None,
+    )
+    _patch_io(sorter, sorter_store)
+    sorter.current_variation = 0
+    sorter.start(0)
+    return sorter.index_list
+
+
+def _run_sorter_inline(items):
+    """Drive InlineAspectBatchSorting; return the flat list of emitted in-indices."""
+    n = len(items)
+    sorter_store = {
+        "crop_resolution": [it["crop_resolution"] for it in items],
+        "bucket_keep": [it["bucket_keep"] for it in items],
+        "bucket_repeat": [it["bucket_repeat"] for it in items],
+        # a data field so get_next_item has something to carry + a stable identity
+        "idx": list(range(n)),
+    }
+    sorter = InlineAspectBatchSorting(
+        resolution_in_name="crop_resolution",
+        names=["idx"],
+        batch_size=BATCH,
+        keep_in_name="bucket_keep",
+        repeat_in_name="bucket_repeat",
+    )
+    _patch_io(sorter, sorter_store)
+    sorter.current_variation = 0
+    sorter.start(0, 0)
+    emitted = []
+    while sorter.has_next():
+        emitted.append(sorter.get_next_item()["idx"])
+    return emitted
+
+
+# --------------------------------------------------------------------------- #
+# Scenario: 8 square (keep) + 3 tall (repeat) + 1 wide (drop)
+# --------------------------------------------------------------------------- #
+
+def _drop_repeat_scenario():
+    resolutions = (
+        [(512, 512)] * 8       # idx 0..7   aspect 1.0  -> keep (8 >= all tiers)
+        + [(512, 256)] * 3     # idx 8..10  aspect 2.0  -> repeat (<6)
+        + [(256, 512)] * 1     # idx 11     aspect 0.5  -> drop (<2)
+    )
+    tiers = [
+        BucketTier(max_size=2, strategy="drop"),
+        BucketTier(max_size=6, strategy="repeat"),
+    ]
+    return resolutions, tiers
+
+
+def test_e2e_bucketing_emits_drop_and_repeat_tags():
+    resolutions, tiers = _drop_repeat_scenario()
+    _, items, out = _run_bucketing(_store(resolutions), tiers, capture=True)
+
+    keep = [it["bucket_keep"] for it in items]
+    repeat = [it["bucket_repeat"] for it in items]
+
+    # the single wide image (idx 11) is dropped; everything else kept
+    assert keep[11] is False
+    assert all(keep[i] for i in range(11))
+
+    # the 3 tall images (idx 8..10) are repeated up to the next batch multiple (4)
+    assert sum(repeat[8:11]) == 4
+    assert sorted(repeat[8:11]) == [1, 1, 2]
+    # square + wide images are not repeated
+    assert repeat[0:8] == [1] * 8 and repeat[11] == 1
+
+    # the histogram + action log printed
+    assert "aspect-rung populations" in out
+    assert "drop" in out and "repeat" in out
+
+
+def test_e2e_drop_repeat_through_random_access_sorter():
+    resolutions, tiers = _drop_repeat_scenario()
+    _, items, _ = _run_bucketing(_store(resolutions), tiers)
+    index_list = _run_sorter_random_access(items)
+
+    counts = Counter(index_list)
+    # dropped wide image never appears
+    assert 11 not in counts
+    # each square image appears exactly once (8 -> two full batches)
+    for i in range(8):
+        assert counts[i] == 1
+    # the tall trio appears with total multiplicity 4 (one full batch)
+    assert sum(counts[i] for i in (8, 9, 10)) == 4
+    # everything the sorter emits is batch-aligned: 8 square + 4 tall = 12
+    assert len(index_list) == 12
+    assert len(index_list) % BATCH == 0
+
+
+def test_e2e_drop_repeat_through_inline_sorter():
+    resolutions, tiers = _drop_repeat_scenario()
+    _, items, _ = _run_bucketing(_store(resolutions), tiers)
+    emitted = _run_sorter_inline(items)
+
+    counts = Counter(emitted)
+    assert 11 not in counts                       # dropped
+    assert all(counts[i] == 1 for i in range(8))  # square kept once each
+    assert sum(counts[i] for i in (8, 9, 10)) == 4  # tall repeated to a batch
+    assert len(emitted) == 12 and len(emitted) % BATCH == 0
+
+
+def test_e2e_disabled_tags_reproduce_upstream_drop():
+    # No tiers: the lone wide image forms a sub-batch bucket and the sorter's
+    # drop-last discards it, exactly like upstream (keep tag is all-True).
+    resolutions = [(512, 512)] * 8 + [(256, 512)] * 1
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+    assert all(it["bucket_keep"] for it in items)
+    assert all(it["bucket_repeat"] == 1 for it in items)
+
+    index_list = _run_sorter_random_access(items, tiers_present=False)
+    counts = Counter(index_list)
+    assert 8 not in counts            # the wide singleton is dropped by drop-last
+    assert len(index_list) == 8       # only the square batches survive
+
+
+# --------------------------------------------------------------------------- #
+# Scenario: donate reassigns crop resolution to the nearest surviving rung
+# --------------------------------------------------------------------------- #
+
+def test_e2e_donate_remaps_crop_resolution():
+    resolutions = (
+        [(512, 512)] * 8       # idx 0..7  square -> keep
+        + [(512, 256)] * 4     # idx 8..11 tall  -> donate (<6) to nearest survivor
+    )
+    tiers = [BucketTier(max_size=6, strategy="donate")]
+    _, items, _ = _run_bucketing(_store(resolutions), tiers)
+
+    square_crop = items[0]["crop_resolution"]
+    tall_native_would_be = items[8]["crop_resolution"]
+
+    # donated tall items now carry the square bucket's crop resolution
+    assert all(items[i]["crop_resolution"] == square_crop for i in range(8, 12))
+    assert tall_native_would_be == square_crop  # (post-donate)
+    # nobody dropped or repeated; donate is a pure resolution remap
+    assert all(it["bucket_keep"] for it in items)
+    assert all(it["bucket_repeat"] == 1 for it in items)
+
+    # through the sorter: one bucket of 12 -> three full batches, none dropped
+    index_list = _run_sorter_random_access(items)
+    assert len(index_list) == 12
+    assert len(set(index_list)) == 12  # each item once (no repeats)
+    assert len({items[i]["crop_resolution"] for i in index_list}) == 1
+
+
+if __name__ == "__main__":
+    import traceback
+
+    tests = sorted(
+        (name, obj)
+        for name, obj in dict(globals()).items()
+        if name.startswith("test_") and callable(obj)
+    )
+    failures = 0
+    for name, fn in tests:
+        try:
+            fn()
+            print(f"PASS  {name}")
+        except Exception:  # noqa: BLE001 -- harness reports all failures
+            failures += 1
+            print(f"FAIL  {name}")
+            traceback.print_exc()
+    print(f"\n{len(tests) - failures}/{len(tests)} passed")
+    raise SystemExit(1 if failures else 0)
