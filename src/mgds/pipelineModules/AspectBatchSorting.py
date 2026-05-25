@@ -1,3 +1,5 @@
+from typing import cast
+
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.SingleVariationRandomAccessPipelineModule import SingleVariationRandomAccessPipelineModule
 
@@ -6,11 +8,22 @@ class AspectBatchSorting(
     PipelineModule,
     SingleVariationRandomAccessPipelineModule,
 ):
-    def __init__(self, resolution_in_name: str, names: [str], batch_size: int):
+    def __init__(
+            self,
+            resolution_in_name: str,
+            names: list[str],
+            batch_size: int,
+            keep_in_name: str | None = None,
+            repeat_in_name: str | None = None,
+    ):
         super(AspectBatchSorting, self).__init__()
         self.resolution_in_name = resolution_in_name
         self.names = names
         self.batch_size = batch_size
+        # Optional population-rebalancing tags from AspectBucketing. When unset,
+        # behavior is identical to upstream (no skips, no duplication).
+        self.keep_in_name = keep_in_name
+        self.repeat_in_name = repeat_in_name
 
         self.bucket_dict = {}
         self.index_list = []
@@ -19,7 +32,12 @@ class AspectBatchSorting(
         return len(self.index_list)
 
     def get_inputs(self) -> list[str]:
-        return [self.resolution_in_name] + self.names
+        inputs = [self.resolution_in_name] + self.names
+        if self.keep_in_name is not None:
+            inputs.append(self.keep_in_name)
+        if self.repeat_in_name is not None:
+            inputs.append(self.repeat_in_name)
+        return inputs
 
     def get_outputs(self) -> list[str]:
         return self.names
@@ -60,18 +78,23 @@ class AspectBatchSorting(
         return index_list
 
     def __sort_resolutions(self, variation: int):
-        resolutions = []
+        # sort samples into dict of lists, with key = resolution. Items tagged
+        # keep=False (drop) are skipped; items tagged repeat>1 are appended that
+        # many times (identical oversampling) so the rung reaches a full batch.
+        self.bucket_dict = {}
         for index in range(self._get_previous_length(self.resolution_in_name)):
+            if self.keep_in_name is not None and \
+                    not self._get_previous_item(self.current_variation, self.keep_in_name, index):
+                continue
+
             resolution = self._get_previous_item(self.current_variation, self.resolution_in_name, index)
 
-            resolutions.append(resolution)
+            repeat = 1
+            if self.repeat_in_name is not None:
+                repeat = max(1, cast(int, self._get_previous_item(self.current_variation, self.repeat_in_name, index)))
 
-        # sort samples into dict of lists, with key = resolution
-        self.bucket_dict = {}
-        for index, resolution in enumerate(resolutions):
-            if resolution not in self.bucket_dict:
-                self.bucket_dict[resolution] = []
-            self.bucket_dict[resolution].append(index)
+            bucket = self.bucket_dict.setdefault(resolution, [])
+            bucket.extend([index] * repeat)
 
     def start(self, variation: int):
         self.__sort_resolutions(variation)

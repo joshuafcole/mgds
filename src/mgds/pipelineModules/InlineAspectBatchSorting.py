@@ -1,3 +1,5 @@
+from typing import cast
+
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.SerialPipelineModule import SerialPipelineModule
 
@@ -11,11 +13,17 @@ class InlineAspectBatchSorting(
             resolution_in_name: str,
             names: list[str],
             batch_size: int,
+            keep_in_name: str | None = None,
+            repeat_in_name: str | None = None,
     ):
         super(InlineAspectBatchSorting, self).__init__()
         self.resolution_in_name = resolution_in_name
         self.names = names
         self.batch_size = batch_size
+        # Optional population-rebalancing tags from AspectBucketing. When unset,
+        # behavior is identical to upstream (no skips, no duplication).
+        self.keep_in_name = keep_in_name
+        self.repeat_in_name = repeat_in_name
 
         self.bucket_dict = {}
         self.in_index_list = []
@@ -30,7 +38,12 @@ class InlineAspectBatchSorting(
         return self.__has_next
 
     def get_inputs(self) -> list[str]:
-        return [self.resolution_in_name] + self.names
+        inputs = [self.resolution_in_name] + self.names
+        if self.keep_in_name is not None:
+            inputs.append(self.keep_in_name)
+        if self.repeat_in_name is not None:
+            inputs.append(self.repeat_in_name)
+        return inputs
 
     def get_outputs(self) -> list[str]:
         return self.names
@@ -38,8 +51,20 @@ class InlineAspectBatchSorting(
     def __shuffle(self, variation: int) -> list[int]:
         rand = self._get_rand(variation)
 
-        length = self._get_previous_length(self.resolution_in_name)
-        index_list = list(range(length))
+        # Expand the index list to honor rebalancing tags before shuffling:
+        # drop keep=False items, and repeat>1 items appear that many times. The
+        # fill loop stays one-append-at-a-time so buckets still trigger at exactly
+        # batch_size (no overshoot). keep/repeat are variation-invariant.
+        length = cast(int, self._get_previous_length(self.resolution_in_name))
+        index_list = []
+        for index in range(length):
+            if self.keep_in_name is not None and \
+                    not self._get_previous_item(variation, self.keep_in_name, index):
+                continue
+            repeat = 1
+            if self.repeat_in_name is not None:
+                repeat = max(1, cast(int, self._get_previous_item(variation, self.repeat_in_name, index)))
+            index_list.extend([index] * repeat)
         rand.shuffle(index_list)
         return index_list
 
