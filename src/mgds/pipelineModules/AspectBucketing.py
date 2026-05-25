@@ -36,6 +36,7 @@ class AspectBucketing(
             target_resolutions_override_in_name: str,
             target_frames_in_name: str,
             frame_dim_enabled: bool,
+            bucket_aspect_tolerance: float,
             scale_resolution_out_name: str,
             crop_resolution_out_name: str,
             possible_resolutions_out_name: str,
@@ -50,6 +51,7 @@ class AspectBucketing(
         self.target_resolutions_override_in_name = target_resolutions_override_in_name
         self.target_frames_in_name = target_frames_in_name
         self.frame_dim_enabled = frame_dim_enabled
+        self.bucket_aspect_tolerance = max(0.0, bucket_aspect_tolerance)
 
         self.scale_resolution_out_name = scale_resolution_out_name
         self.crop_resolution_out_name = crop_resolution_out_name
@@ -105,11 +107,49 @@ class AspectBucketing(
             # remove duplicates
             new_resolutions = list(set(new_resolutions))
 
+            # Optionally collapse nearby aspect ratios onto a shared crop
+            # resolution so more samples land in the same exact batch bucket.
+            new_resolutions = self.__collapse_close_aspects(new_resolutions)
+
             # add to lists
             possible_resolutions[target_resolution] = new_resolutions
             possible_aspects[target_resolution] = [h / w for (h, w) in new_resolutions]
 
         return possible_resolutions, possible_aspects
+
+    def __collapse_close_aspects(
+            self,
+            resolutions: list[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        if self.bucket_aspect_tolerance <= 0 or len(resolutions) <= 1:
+            return resolutions
+
+        sorted_resolutions = sorted(resolutions, key=lambda resolution: resolution[0] / resolution[1])
+        grouped_resolutions: list[list[tuple[int, int]]] = []
+
+        for resolution in sorted_resolutions:
+            aspect = resolution[0] / resolution[1]
+            if not grouped_resolutions:
+                grouped_resolutions.append([resolution])
+                continue
+
+            previous_group = grouped_resolutions[-1]
+            previous_aspect = previous_group[-1][0] / previous_group[-1][1]
+            if abs(aspect - previous_aspect) <= self.bucket_aspect_tolerance:
+                previous_group.append(resolution)
+            else:
+                grouped_resolutions.append([resolution])
+
+        collapsed_resolutions = []
+        for group in grouped_resolutions:
+            mean_aspect = sum(h / w for h, w in group) / len(group)
+            representative = min(
+                group,
+                key=lambda resolution: abs((resolution[0] / resolution[1]) - mean_aspect)
+            )
+            collapsed_resolutions.append(representative)
+
+        return collapsed_resolutions
 
     def __get_bucket(self, rand: Random, h: int, w: int, target_resolution: int) -> tuple[int, int]:
         aspect = h / w
