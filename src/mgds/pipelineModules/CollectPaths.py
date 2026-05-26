@@ -1,4 +1,5 @@
 import os
+from typing import Any, cast
 
 from tqdm import tqdm
 
@@ -42,45 +43,56 @@ class CollectPaths(
     def get_outputs(self) -> list[str]:
         return [self.path_out_name, self.concept_out_name]
 
-    def __list_files(self, path: str, include_subdirectories: bool) -> list[str]:
-        dir_list = [os.path.join(path, filename) for filename in os.listdir(path)]
-
-        files = list(filter(os.path.isfile, dir_list))
-
+    def __iter_files(self, path: str, include_subdirectories: bool):
         if include_subdirectories:
-            sub_directories = list(filter(os.path.isdir, dir_list))
-            for sub_directory in sub_directories:
-                if os.path.basename(sub_directory).startswith('.'):
-                    continue
-                files.extend(self.__list_files(sub_directory, include_subdirectories))
+            for root, dir_names, file_names in os.walk(path):
+                dir_names[:] = [dir_name for dir_name in dir_names if not dir_name.startswith('.')]
+                for file_name in file_names:
+                    yield os.path.join(root, file_name)
+            return
 
-        return files
+        for file_name in os.listdir(path):
+            full_path = os.path.join(path, file_name)
+            if os.path.isfile(full_path):
+                yield full_path
 
     def start(self, variation: int):
-        for in_index in tqdm(range(self._get_previous_length(self.concept_in_name)), desc='enumerating sample paths'):
-            concept = self._get_previous_item(variation, self.concept_in_name, in_index)
-            enabled = concept[self.enabled_in_name]
-            if enabled:
-                include_subdirectories = self._get_previous_item(variation, self.include_subdirectories_in_name, in_index)
-                path = concept[self.path_in_name]
+        concept_count = cast(int, self._get_previous_length(self.concept_in_name))
+        with tqdm(total=concept_count, desc='enumerating concepts', unit='concept') as concept_bar:
+            for in_index in range(concept_count):
+                concept = cast(dict[str, Any], self._get_previous_item(variation, self.concept_in_name, in_index))
+                enabled = concept[self.enabled_in_name]
+                if enabled:
+                    include_subdirectories = bool(self._get_previous_item(variation, self.include_subdirectories_in_name, in_index))
+                    path = cast(str, concept[self.path_in_name])
+                    concept_label = concept.get('name') or os.path.basename(path.rstrip('/\\')) or path
 
-                file_names = sorted(self.__list_files(path, include_subdirectories))
+                    file_names = []
+                    with tqdm(desc=f"scanning {concept_label}", unit='files', leave=False, smoothing=0.1) as file_bar:
+                        for file_name in self.__iter_files(path, include_subdirectories):
+                            file_bar.update(1)
+                            file_names.append(file_name)
 
-                file_names = list(filter(lambda name: os.path.splitext(name)[1].lower() in self.extensions, file_names))
+                    file_names = sorted(file_names)
+                    file_names = list(filter(lambda name: os.path.splitext(name)[1].lower() in self.extensions, file_names))
 
-                if self.include_postfix:
-                    file_names = list(filter(
-                        lambda name: any(os.path.splitext(name)[0].endswith(postfix) for postfix in self.include_postfix),
-                        file_names))
+                    if self.include_postfix:
+                        include_postfix = cast(list[str], self.include_postfix)
+                        file_names = list(filter(
+                            lambda name: any(os.path.splitext(name)[0].endswith(postfix) for postfix in include_postfix),
+                            file_names))
 
-                if self.exclude_postfix:
-                    file_names = list(filter(lambda name: not any(
-                        os.path.splitext(name)[0].endswith(postfix) for postfix in self.exclude_postfix), file_names))
+                    if self.exclude_postfix:
+                        file_names = list(filter(lambda name: not any(
+                            os.path.splitext(name)[0].endswith(postfix) for postfix in self.exclude_postfix), file_names))
 
-                self.paths.extend(file_names)
-                self.concepts.extend([concept] * len(file_names))
+                    print(f"[CollectPaths] {concept_label}: discovered {len(file_names)} matching files")
+                    self.paths.extend(file_names)
+                    self.concepts.extend([concept] * len(file_names))
 
-    def get_item(self, variation: int, index: int, requested_name: str = None) -> dict:
+                concept_bar.update(1)
+
+    def get_item(self, variation: int, index: int, requested_name: str | None = None) -> dict:
         #note: index is not the same index as the index in previous nodes
         return {
             self.path_out_name: self.paths[index],
