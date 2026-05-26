@@ -12,7 +12,6 @@ from mgds.util.bucketRebalancing import (
     BORROW_COPY,
     DONATE,
     DROP,
-    KEEP,
     REPEAT,
     BucketTier,
     assign_nearest_rung,
@@ -218,14 +217,59 @@ def test_plan_borrow_does_not_deplete_donor_below_batch():
     assert any("no donor surplus" in line for line in plan.actions)
 
 
-def test_plan_borrow_copy_mode_falls_back_to_move_with_note():
+def test_plan_borrow_copy_fills_via_duplicates_without_touching_donor():
+    # rung0 (1.0) keep x10, rung1 (2.0) borrow-copy x3
     aspects = [1.0] * 10 + [2.0] * 3
     rungs = [1.0, 2.0]
     tiers = [BucketTier(max_size=6, strategy=BORROW, mode=BORROW_COPY)]
     plan = plan_rebalance(aspects, rungs, tiers, batch_size=4)
-    assert any("copy mode not yet supported" in line for line in plan.actions)
-    # still performs the move
-    assert sum(1 for ov in plan.override_aspect if ov == 2.0) == 1
+
+    # copy never moves anyone: no overrides, no drops, no repeats
+    assert plan.override_aspect == [None] * 13
+    assert all(plan.keep)
+    assert plan.repeat == [1] * 13
+
+    # one duplicate is minted to lift the borrow rung 3 -> 4 (next batch multiple)
+    assert len(plan.copies) == 1
+    donor, aspect = plan.copies[0]
+    assert donor < 10, "copy donor must be a native 1.0 (keep) item"
+    assert aspect == 2.0, "duplicate is snapped to the borrow rung's aspect"
+    assert any("copies from neighbors" in line for line in plan.actions)
+
+
+def test_plan_borrow_copy_does_not_deplete_small_donor():
+    # donor rung has exactly one batch; move could not borrow, but copy can
+    # (it never removes the donor's originals).
+    aspects = [1.0] * 4 + [2.0] * 2  # rung0 keep x4, rung1 borrow-copy x2
+    rungs = [1.0, 2.0]
+    tiers = [BucketTier(max_size=4, strategy=BORROW, mode=BORROW_COPY)]  # rung0 (4) is KEEP
+    plan = plan_rebalance(aspects, rungs, tiers, batch_size=4)
+
+    # borrow rung needs 2 more to reach a batch of 4; both come as copies
+    assert len(plan.copies) == 2
+    assert all(donor < 4 and aspect == 2.0 for donor, aspect in plan.copies)
+    # donor untouched: still all kept, no overrides
+    assert all(plan.keep)
+    assert plan.override_aspect == [None] * 6
+
+
+def test_plan_borrow_copy_uses_distinct_donors_within_a_rung():
+    aspects = [1.0] * 10 + [2.0] * 1  # rung1 needs 3 copies to reach 4
+    rungs = [1.0, 2.0]
+    tiers = [BucketTier(max_size=6, strategy=BORROW, mode=BORROW_COPY)]
+    plan = plan_rebalance(aspects, rungs, tiers, batch_size=4)
+    donors = [donor for donor, _ in plan.copies]
+    assert len(plan.copies) == 3
+    assert len(set(donors)) == 3, "each copy should re-crop a distinct donor image"
+
+
+def test_plan_borrow_copy_is_deterministic():
+    aspects = [1.0] * 10 + [2.0] * 3
+    rungs = [1.0, 2.0]
+    tiers = [BucketTier(max_size=6, strategy=BORROW, mode=BORROW_COPY)]
+    a = plan_rebalance(aspects, rungs, tiers, batch_size=4)
+    b = plan_rebalance(aspects, rungs, tiers, batch_size=4)
+    assert a.copies == b.copies
 
 
 # --------------------------------------------------------------------------- #

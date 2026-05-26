@@ -1,16 +1,19 @@
 import itertools
-import math
 from typing import Any, cast
 
 import numpy as np
+from tqdm import tqdm
 
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.RandomAccessPipelineModule import RandomAccessPipelineModule
 from mgds.util.bucketRebalancing import (
+    ASPECT_LADDER,
     BucketTier,
     RebalancePlan,
+    build_bucket_resolutions,
     format_histogram,
     plan_rebalance,
+    quantize_resolution,
 )
 
 
@@ -19,18 +22,8 @@ class AspectBucketing(
     RandomAccessPipelineModule,
 ):
 
-    # all possible target aspect ratios
-    all_possible_input_aspects = [
-        (1.0, 1.0),
-        (1.0, 1.25),
-        (1.0, 1.5),
-        (1.0, 1.75),
-        (1.0, 2.0),
-        (1.0, 2.5),
-        (1.0, 3.0),
-        (1.0, 3.5),
-        (1.0, 4.0),
-    ]
+    # all possible target aspect ratios (canonical ladder; shared with the planner)
+    all_possible_input_aspects = ASPECT_LADDER
 
     def __init__(
             self,
@@ -49,6 +42,7 @@ class AspectBucketing(
             min_bucket_tiers: list[BucketTier] | None = None,
             keep_out_name: str | None = None,
             repeat_out_name: str | None = None,
+            override_aspect_in_name: str | None = None,
     ):
         super(AspectBucketing, self).__init__()
 
@@ -73,6 +67,12 @@ class AspectBucketing(
         self.min_bucket_tiers = list(min_bucket_tiers) if min_bucket_tiers else []
         self.keep_out_name = keep_out_name
         self.repeat_out_name = repeat_out_name
+        # Consumer mode: when set, an upstream planner (AspectBucketRebalance) has
+        # already decided every row's fate and supplies the per-row override aspect
+        # through this field. This module then does no planning of its own -- it
+        # just snaps to the supplied aspect (used for borrow-copy, whose duplicate
+        # rows can only be minted upstream). None => self-plan from min_bucket_tiers.
+        self.override_aspect_in_name = override_aspect_in_name
 
         self.bucket_resolutions = {}
         self.bucket_aspects = {}
@@ -86,16 +86,19 @@ class AspectBucketing(
         self._repeat: list[int] | None = None
 
     def length(self) -> int:
-        return self._get_previous_length(self.resolution_in_name)
+        return cast(int, self._get_previous_length(self.resolution_in_name))
 
     def get_inputs(self) -> list[str]:
-        return [
+        inputs = [
             self.resolution_in_name,
             self.target_resolutions_in_name,
             self.enable_target_resolutions_override_in_name,
             self.target_resolutions_override_in_name,
             self.target_frames_in_name,
         ]
+        if self.override_aspect_in_name is not None:
+            inputs.append(self.override_aspect_in_name)
+        return inputs
 
     def get_outputs(self) -> list[str]:
         outputs = [self.scale_resolution_out_name, self.crop_resolution_out_name, self.possible_resolutions_out_name]
@@ -106,82 +109,19 @@ class AspectBucketing(
         return outputs
 
     def __quantize_resolution(self, resolution: tuple[float, float], quantization: int) -> tuple[int, int]:
-        return (
-            round(resolution[0] / quantization) * quantization,
-            round(resolution[1] / quantization) * quantization,
-        )
+        return quantize_resolution(resolution, quantization)
 
     def __create_automatic_buckets(
             self,
             target_resolutions: list[int],
     ) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[float]]]:
-
-        possible_resolutions = {}
-        possible_aspects = {}
-
-        for target_resolution in target_resolutions:
-            # normalize to the same pixel count
-            new_resolutions = [(
-                h / math.sqrt(h * w) * target_resolution,
-                w / math.sqrt(h * w) * target_resolution
-            ) for (h, w) in self.all_possible_input_aspects]
-
-            # add inverted dimensions
-            new_resolutions = new_resolutions + [(w, h) for (h, w) in new_resolutions]
-
-            # quantization
-            new_resolutions = [self.__quantize_resolution(resolution, self.quantization) for resolution in
-                               new_resolutions]
-
-            # remove duplicates
-            new_resolutions = list(set(new_resolutions))
-
-            # Optionally collapse nearby aspect ratios onto a shared crop
-            # resolution so more samples land in the same exact batch bucket.
-            new_resolutions = self.__collapse_close_aspects(new_resolutions)
-
-            # add to lists
-            possible_resolutions[target_resolution] = new_resolutions
-            possible_aspects[target_resolution] = [h / w for (h, w) in new_resolutions]
-
-        return possible_resolutions, possible_aspects
-
-    def __collapse_close_aspects(
-            self,
-            resolutions: list[tuple[int, int]],
-    ) -> list[tuple[int, int]]:
-        if self.bucket_aspect_tolerance <= 0 or len(resolutions) <= 1:
-            return resolutions
-
-        sorted_resolutions = sorted(resolutions, key=lambda resolution: resolution[0] / resolution[1])
-        grouped_resolutions: list[list[tuple[int, int]]] = []
-
-        for resolution in sorted_resolutions:
-            aspect = resolution[0] / resolution[1]
-            if not grouped_resolutions:
-                grouped_resolutions.append([resolution])
-                continue
-
-            previous_group = grouped_resolutions[-1]
-            previous_aspect = previous_group[-1][0] / previous_group[-1][1]
-            if abs(aspect - previous_aspect) <= self.bucket_aspect_tolerance:
-                previous_group.append(resolution)
-            else:
-                grouped_resolutions.append([resolution])
-
-        collapsed_resolutions = []
-        for group in grouped_resolutions:
-            mean_aspect = sum(h / w for h, w in group) / len(group)
-            representative = min(
-                group,
-                key=lambda resolution: abs((resolution[0] / resolution[1]) - mean_aspect)
-            )
-            collapsed_resolutions.append(representative)
-
-        return collapsed_resolutions
+        # Delegate to the shared ladder builder so the rebalancing planner and this
+        # module agree, bit-for-bit, on which rung an image lands in.
+        return build_bucket_resolutions(target_resolutions, self.quantization, self.bucket_aspect_tolerance)
 
     def __get_bucket(self, aspect: float, target_resolution: int) -> tuple[int, int]:
-        bucket_index = np.argmin(abs(self.bucket_aspects[target_resolution] - aspect))
+        bucket_aspects = cast(np.ndarray, self.bucket_aspects[target_resolution])
+        bucket_index = np.argmin(abs(bucket_aspects - aspect))
         return self.bucket_resolutions[target_resolution][bucket_index]
 
     @staticmethod
@@ -212,9 +152,12 @@ class AspectBucketing(
         possible_target_resolutions = set()
         possible_fixed_resolutions = set()
         possible_frames = {1}
+        target_resolution_count = cast(int, self._get_previous_length(self.target_resolutions_in_name))
 
-        for index in range(self._get_previous_length(self.target_resolutions_in_name)):
-            resolutions = self._get_previous_item(variation, self.target_resolutions_in_name, index)
+        print(f"[AspectBucketing] collecting resolution specs for {target_resolution_count} items")
+
+        for index in tqdm(range(target_resolution_count), desc='bucketing: resolution specs', unit='items', leave=False):
+            resolutions = cast(str, self._get_previous_item(variation, self.target_resolutions_in_name, index))
             if 'x' in resolutions and ',' not in resolutions:
                 res = resolutions.strip().split('x')
                 possible_fixed_resolutions.add(
@@ -226,8 +169,10 @@ class AspectBucketing(
                 possible_target_resolutions |= set([int(res.strip()) for res in resolutions.split(',')])
 
         if self.target_resolutions_override_in_name is not None:
-            for index in range(self._get_previous_length(self.target_resolutions_override_in_name)):
-                resolutions = self._get_previous_item(variation, self.target_resolutions_override_in_name, index)
+            override_count = cast(int, self._get_previous_length(self.target_resolutions_override_in_name))
+            print(f"[AspectBucketing] collecting override resolution specs for {override_count} items")
+            for index in tqdm(range(override_count), desc='bucketing: override specs', unit='items', leave=False):
+                resolutions = cast(str, self._get_previous_item(variation, self.target_resolutions_override_in_name, index))
                 if 'x' in resolutions and ',' not in resolutions:
                     res = resolutions.strip().split('x')
                     possible_fixed_resolutions.add(
@@ -238,9 +183,16 @@ class AspectBucketing(
                 else:
                     possible_target_resolutions |= set([int(res.strip()) for res in resolutions.split(',')])
 
-        for index in range(self._get_previous_length(self.target_frames_in_name)):
-            frames = self._get_previous_item(variation, self.target_frames_in_name, index)
+        frame_count = cast(int, self._get_previous_length(self.target_frames_in_name))
+        print(f"[AspectBucketing] collecting frame counts for {frame_count} items")
+        for index in tqdm(range(frame_count), desc='bucketing: frame specs', unit='items', leave=False):
+            frames = cast(int | str, self._get_previous_item(variation, self.target_frames_in_name, index))
             possible_frames.add(int(frames))
+
+        print(
+            f"[AspectBucketing] building {len(possible_target_resolutions)} budget buckets, "
+            f"{len(possible_fixed_resolutions)} fixed resolutions, {len(possible_frames)} frame variants"
+        )
 
         self.bucket_resolutions, self.bucket_aspects = \
             self.__create_automatic_buckets(list(possible_target_resolutions))
@@ -255,7 +207,9 @@ class AspectBucketing(
         # Plan population rebalancing once, while bucket_aspects is still a plain
         # dict of float lists (before the numpy conversion below). Populations are
         # budget- and variation-invariant, so a single plan serves every epoch.
-        if self._keep is None:
+        # In consumer mode the plan was made upstream and arrives per-row as a tag,
+        # so we skip our own planning entirely.
+        if self.override_aspect_in_name is None and self._keep is None:
             self.__compute_rebalance_plan(variation)
 
         self.bucket_aspects = {k: np.array(v) for (k, v) in self.bucket_aspects.items()}
@@ -281,12 +235,18 @@ class AspectBucketing(
         # keep their defaults (kept, no override, no repeat).
         budget_indices: list[int] = []
         budget_aspects: list[float] = []
-        for index in range(n):
+        print(f"[AspectBucketing] planning populations for {n} items")
+        for index in tqdm(range(n), desc='bucketing: plan items', unit='items', leave=False):
             if self.__is_fixed_resolution(self.__target_resolutions_string(variation, index)):
                 continue
-            res = self._get_previous_item(variation, self.resolution_in_name, index)
+            res = cast(tuple, self._get_previous_item(variation, self.resolution_in_name, index))
             budget_indices.append(index)
             budget_aspects.append(res[-2] / res[-1])
+
+        print(
+            f"[AspectBucketing] rebalancing {len(budget_indices)} budget-based items; "
+            f"{n - len(budget_indices)} fixed-resolution items bypass bucketing"
+        )
 
         plan = plan_rebalance(budget_aspects, self.rung_aspects, self.min_bucket_tiers, self.batch_size)
         for j, i in enumerate(budget_indices):
@@ -309,7 +269,7 @@ class AspectBucketing(
         for line in plan.actions:
             print(f"  {line}")
 
-    def get_item(self, variation: int, index: int, requested_name: str = None) -> dict:
+    def get_item(self, variation: int, index: int, requested_name: str | None = None) -> dict:
         rand = self._get_rand(variation, index)
         resolution = cast(tuple, self._get_previous_item(variation, self.resolution_in_name, index))
         aspect = resolution[-2] / resolution[-1]
@@ -324,9 +284,14 @@ class AspectBucketing(
             target_resolutions = [int(res.strip()) for res in target_resolutions.split(',')]
 
             budget = rand.choice(target_resolutions)
-            # Honor a planned rung override (donate / borrow-move); otherwise snap
-            # to the bucket nearest the image's native aspect, as upstream does.
-            override = self._override_aspect[index] if self._override_aspect is not None else None
+            # Honor a planned rung override (donate / borrow-move / borrow-copy
+            # duplicate); otherwise snap to the bucket nearest the image's native
+            # aspect, as upstream does. The override comes from an upstream planner
+            # tag in consumer mode, else from our own plan.
+            if self.override_aspect_in_name is not None:
+                override = self._get_previous_item(variation, self.override_aspect_in_name, index)
+            else:
+                override = self._override_aspect[index] if self._override_aspect is not None else None
             snap_aspect = override if override is not None else aspect
             target_resolution = self.__get_bucket(snap_aspect, budget)
 

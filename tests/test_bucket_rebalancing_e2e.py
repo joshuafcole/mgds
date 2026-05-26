@@ -12,13 +12,18 @@ Run with pytest or directly: ``python tests/test_bucket_rebalancing_e2e.py``.
 
 import contextlib
 import io
+import os
+import tempfile
 from collections import Counter
 from random import Random
 
+from PIL import Image
+
 from mgds.pipelineModules.AspectBatchSorting import AspectBatchSorting
 from mgds.pipelineModules.AspectBucketing import AspectBucketing
+from mgds.pipelineModules.AspectBucketRebalance import AspectBucketRebalance
 from mgds.pipelineModules.InlineAspectBatchSorting import InlineAspectBatchSorting
-from mgds.util.bucketRebalancing import BucketTier
+from mgds.util.bucketRebalancing import BORROW, BORROW_COPY, BucketTier
 
 QUANT = 64
 BATCH = 4
@@ -244,6 +249,137 @@ def test_e2e_donate_remaps_crop_resolution():
     assert len(index_list) == 12
     assert len(set(index_list)) == 12  # each item once (no repeats)
     assert len({items[i]["crop_resolution"] for i in index_list}) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Scenario: borrow-copy mints real re-cropped duplicate rows that fill the
+# borrow bucket, driving the full AspectBucketRebalance -> AspectBucketing
+# (consumer mode) -> sorter chain over actual image files.
+# --------------------------------------------------------------------------- #
+
+def _write_image(path, height, width):
+    Image.new("RGB", (width, height)).save(path)  # PIL size is (width, height)
+
+
+def _make_rebalance(store, tiers):
+    module = AspectBucketRebalance(
+        path_in_name="image_path",
+        concept_in_name="concept",
+        target_resolution_in_name="settings.target_resolution",
+        enable_target_resolutions_override_in_name="concept.enable_override",
+        target_resolutions_override_in_name="concept.resolution_override",
+        quantization=QUANT,
+        bucket_aspect_tolerance=0.0,
+        batch_size=BATCH,
+        min_bucket_tiers=tiers,
+        image_extensions={".png"},
+        path_out_name="image_path",
+        concept_out_name="concept",
+        keep_out_name="bucket_keep",
+        repeat_out_name="bucket_repeat",
+        override_aspect_out_name="bucket_override_aspect",
+    )
+    _patch_io(module, store)
+    return module
+
+
+def _consumer_bucketing(store):
+    module = AspectBucketing(
+        quantization=QUANT,
+        resolution_in_name="original_resolution",
+        target_resolution_in_name="settings.target_resolution",
+        enable_target_resolutions_override_in_name="concept.enable_override",
+        target_resolutions_override_in_name="concept.resolution_override",
+        target_frames_in_name="settings.target_frames",
+        frame_dim_enabled=False,
+        bucket_aspect_tolerance=0.0,
+        scale_resolution_out_name="scale_resolution",
+        crop_resolution_out_name="crop_resolution",
+        possible_resolutions_out_name="possible_resolutions",
+        batch_size=BATCH,
+        min_bucket_tiers=[],                       # consumer: no self-planning
+        keep_out_name=None,
+        repeat_out_name=None,
+        override_aspect_in_name="bucket_override_aspect",
+    )
+    _patch_io(module, store)
+    return module
+
+
+def test_e2e_borrow_copy_mints_duplicate_rows_through_full_chain():
+    # 8 square (keep) + 2 tall (borrow-copy). Tall needs 2 more to reach a batch
+    # of 4, so 2 re-cropped duplicate rows are minted from square donors.
+    src_res = [(64, 64)] * 8 + [(64, 32)] * 2  # (h, w): square aspect 1.0, tall 2.0
+    tiers = [BucketTier(max_size=6, strategy=BORROW, mode=BORROW_COPY)]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = []
+        for i, (h, w) in enumerate(src_res):
+            p = os.path.join(tmp, f"img_{i}.png")
+            _write_image(p, h, w)
+            paths.append(p)
+
+        n = len(paths)
+        rebalance_store = {
+            "image_path": paths,
+            "concept": [{"path": tmp}] * n,
+            "settings.target_resolution": ["512"] * n,
+            "concept.enable_override": [False] * n,
+            "concept.resolution_override": ["512"] * n,
+        }
+        rebal = _make_rebalance(rebalance_store, tiers)
+        rebal.start(0)
+
+        # two duplicate rows appended (10 originals -> 12 rows), both re-using a
+        # square donor's image path but tagged with the tall rung's aspect.
+        assert rebal.length() == n + 2
+        rows = [rebal.get_item(0, i) for i in range(rebal.length())]
+        assert all(r["bucket_keep"] for r in rows)               # copy drops nobody
+        assert all(r["bucket_repeat"] == 1 for r in rows)        # copy repeats nobody
+        copy_rows = rows[n:]
+        assert all(r["image_path"] in paths[:8] for r in copy_rows)  # donors are squares
+        assert all(r["bucket_override_aspect"] is not None for r in copy_rows)
+        assert all(rows[i]["bucket_override_aspect"] is None for i in range(n))  # originals untouched
+
+    # feed the (expanded) rows into AspectBucketing in consumer mode
+    src_index = [paths.index(r["image_path"]) for r in rows]
+    consumer_store = {
+        "original_resolution": [src_res[s] for s in src_index],
+        "settings.target_resolution": ["512"] * len(rows),
+        "settings.target_frames": ["1"] * len(rows),
+        "concept.enable_override": [False] * len(rows),
+        "concept.resolution_override": ["512"] * len(rows),
+        "bucket_override_aspect": [r["bucket_override_aspect"] for r in rows],
+    }
+    bucketing = _consumer_bucketing(consumer_store)
+    bucketing.start(0)
+    crops = [bucketing.get_item(0, i)["crop_resolution"] for i in range(len(rows))]
+
+    # the two copy rows land in the SAME crop bucket as the native tall images
+    tall_crop = crops[8]
+    assert crops[9] == tall_crop
+    assert crops[10] == tall_crop and crops[11] == tall_crop
+    # square donors still occupy their own (different) bucket -- not depleted
+    assert crops[0] != tall_crop
+    assert sum(1 for c in crops if c == tall_crop) == 4  # 2 native + 2 copies = one batch
+
+    # through the sorter: tall bucket now forms a full batch; nothing dropped
+    sorter_store = {
+        "crop_resolution": crops,
+        "bucket_keep": [r["bucket_keep"] for r in rows],
+        "bucket_repeat": [r["bucket_repeat"] for r in rows],
+    }
+    sorter = AspectBatchSorting(
+        resolution_in_name="crop_resolution", names=[], batch_size=BATCH,
+        keep_in_name="bucket_keep", repeat_in_name="bucket_repeat",
+    )
+    _patch_io(sorter, sorter_store)
+    sorter.current_variation = 0
+    sorter.start(0)
+    index_list = sorter.index_list
+    assert len(index_list) == 12 and len(index_list) % BATCH == 0  # 8 square + 4 tall
+    tall_indices = [i for i, c in enumerate(crops) if c == tall_crop]
+    assert sum(1 for i in index_list if i in tall_indices) == 4   # tall batch survives
 
 
 if __name__ == "__main__":
