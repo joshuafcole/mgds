@@ -15,6 +15,7 @@ class AspectBatchSorting(
             batch_size: int,
             keep_in_name: str | None = None,
             repeat_in_name: str | None = None,
+            fill_partial_buckets: bool = False,
     ):
         super(AspectBatchSorting, self).__init__()
         self.resolution_in_name = resolution_in_name
@@ -24,6 +25,12 @@ class AspectBatchSorting(
         # behavior is identical to upstream (no skips, no duplication).
         self.keep_in_name = keep_in_name
         self.repeat_in_name = repeat_in_name
+        # When True, a bucket's trailing partial batch is padded up to batch_size by
+        # repeating randomly chosen members instead of being dropped. This makes the
+        # fill happen on the *realized* per-epoch population (after upstream balancing
+        # may have resampled a subset), which a once-at-setup rebalance plan cannot
+        # guarantee. Default False preserves upstream drop-last behavior exactly.
+        self.fill_partial_buckets = fill_partial_buckets
 
         self.bucket_dict = {}
         self.index_list = []
@@ -47,33 +54,38 @@ class AspectBatchSorting(
 
         bucket_dict = {key: value.copy() for (key, value) in self.bucket_dict.items()}
 
-        # generate a shuffled list of batches in the format (resolution, batch index within resolution)
-        batches = []
-        for bucket_key in bucket_dict.keys():
-            batch_count = int(len(bucket_dict[bucket_key]) / self.batch_size)
-            batches.extend((bucket_key, i) for i in range(batch_count))
-        rand.shuffle(batches)
-
-        # for each bucket, generate a shuffled list of samples
-        for bucket_key, bucket in bucket_dict.items():
+        # shuffle the samples within each bucket
+        for bucket in bucket_dict.values():
             rand.shuffle(bucket)
 
-        # drop images for full buckets
-        for bucket_key in bucket_dict.keys():
-            samples = bucket_dict[bucket_key]
-            samples_to_drop = len(samples) % self.batch_size
-            for i in range(samples_to_drop):
-                # print('dropping sample from bucket ' + str(bucket_key))
-                samples.pop()
+        # reconcile each bucket to a whole number of batches. By default the trailing
+        # partial batch is dropped (upstream drop-last). With fill_partial_buckets, a
+        # non-empty partial batch is instead padded up to batch_size by repeating
+        # randomly chosen members, so a sparse bucket still trains every epoch rather
+        # than being silently discarded -- the fill is applied to the realized
+        # per-epoch population, which a once-at-setup plan cannot guarantee.
+        for bucket in bucket_dict.values():
+            remainder = len(bucket) % self.batch_size
+            if remainder == 0:
+                continue
+            if self.fill_partial_buckets and bucket:
+                bucket.extend(rand.choices(bucket, k=self.batch_size - remainder))
+            else:
+                del bucket[len(bucket) - remainder:]
 
-        # calculate the order of samples
+        # generate a shuffled list of batches over the reconciled buckets, in the
+        # format (resolution, batch index within resolution)
+        batches = []
+        for bucket_key, bucket in bucket_dict.items():
+            for i in range(len(bucket) // self.batch_size):
+                batches.append((bucket_key, i))
+        rand.shuffle(batches)
+
+        # flatten into the final per-sample order
         index_list = []
         for bucket_key, bucket_index in batches:
-            for i in range(bucket_index * self.batch_size, (bucket_index + 1) * self.batch_size):
-                index_list.append(bucket_dict[bucket_key][i])
-
-        # print(bucket_dict)
-        # print(index_list)
+            start = bucket_index * self.batch_size
+            index_list.extend(bucket_dict[bucket_key][start:start + self.batch_size])
 
         return index_list
 

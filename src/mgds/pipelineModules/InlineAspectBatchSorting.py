@@ -15,6 +15,7 @@ class InlineAspectBatchSorting(
             batch_size: int,
             keep_in_name: str | None = None,
             repeat_in_name: str | None = None,
+            fill_partial_buckets: bool = False,
     ):
         super(InlineAspectBatchSorting, self).__init__()
         self.resolution_in_name = resolution_in_name
@@ -24,6 +25,11 @@ class InlineAspectBatchSorting(
         # behavior is identical to upstream (no skips, no duplication).
         self.keep_in_name = keep_in_name
         self.repeat_in_name = repeat_in_name
+        # When True, leftover partial buckets are padded up to batch_size by repeating
+        # members (and emitted) instead of being dropped at end-of-stream. Mirrors
+        # AspectBatchSorting.fill_partial_buckets for the un-cached path. Default False
+        # preserves upstream drop-last behavior exactly.
+        self.fill_partial_buckets = fill_partial_buckets
 
         self.bucket_dict = {}
         self.in_index_list = []
@@ -98,6 +104,20 @@ class InlineAspectBatchSorting(
                 self.current_resolution = resolution
                 self.__has_next = True
                 return
+
+        # input exhausted. With fill_partial_buckets, pad the next non-empty partial
+        # bucket up to a full batch by repeating members and emit it, so a sparse
+        # bucket trains rather than being dropped. Without it, leftover partials are
+        # discarded (upstream behavior).
+        if self.fill_partial_buckets:
+            rand = self._get_rand(self.current_variation)
+            for resolution, bucket in self.bucket_dict.items():
+                if bucket:
+                    pad = rand.choices(bucket, k=self.batch_size - len(bucket))
+                    bucket.extend(pad)
+                    self.current_resolution = resolution
+                    self.__has_next = True
+                    return
 
         # not enough items to fill a bucket, signal end of iteration
         self.__has_next = False

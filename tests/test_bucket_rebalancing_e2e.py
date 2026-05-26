@@ -93,7 +93,7 @@ def _run_bucketing(store, tiers, capture=False):
     return module, items, buf.getvalue()
 
 
-def _run_sorter_random_access(items, tiers_present=True):
+def _run_sorter_random_access(items, tiers_present=True, fill=False):
     """Drive AspectBatchSorting over the AspectBucketing outputs; return index_list."""
     sorter_store = {
         "crop_resolution": [it["crop_resolution"] for it in items],
@@ -106,6 +106,7 @@ def _run_sorter_random_access(items, tiers_present=True):
         batch_size=BATCH,
         keep_in_name="bucket_keep" if tiers_present else None,
         repeat_in_name="bucket_repeat" if tiers_present else None,
+        fill_partial_buckets=fill,
     )
     _patch_io(sorter, sorter_store)
     sorter.current_variation = 0
@@ -113,7 +114,7 @@ def _run_sorter_random_access(items, tiers_present=True):
     return sorter.index_list
 
 
-def _run_sorter_inline(items):
+def _run_sorter_inline(items, fill=False):
     """Drive InlineAspectBatchSorting; return the flat list of emitted in-indices."""
     n = len(items)
     sorter_store = {
@@ -129,6 +130,7 @@ def _run_sorter_inline(items):
         batch_size=BATCH,
         keep_in_name="bucket_keep",
         repeat_in_name="bucket_repeat",
+        fill_partial_buckets=fill,
     )
     _patch_io(sorter, sorter_store)
     sorter.current_variation = 0
@@ -220,6 +222,58 @@ def test_e2e_disabled_tags_reproduce_upstream_drop():
     counts = Counter(index_list)
     assert 8 not in counts            # the wide singleton is dropped by drop-last
     assert len(index_list) == 8       # only the square batches survive
+
+
+# --------------------------------------------------------------------------- #
+# Scenario: fill_partial_buckets pads the realized partial batch instead of
+# drop-lasting it (the realized-population fix for SAMPLES balancing).
+# --------------------------------------------------------------------------- #
+
+def test_e2e_fill_pads_partial_bucket_random_access():
+    # A lone wide image forms a sub-batch bucket. fill_partial_buckets pads it up to a
+    # full batch (repeating it) rather than dropping it, so it still trains. This is
+    # what keeps every epoch's batch count stable when SAMPLES balancing feeds the
+    # sorter a different subset each epoch.
+    resolutions = [(512, 512)] * 8 + [(256, 512)] * 1
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+
+    # drop mode (default) discards the singleton, exactly like upstream
+    dropped = _run_sorter_random_access(items, tiers_present=False, fill=False)
+    assert Counter(dropped)[8] == 0 and len(dropped) == 8
+
+    # fill mode pads the singleton's bucket to a full batch; nothing dropped
+    filled = _run_sorter_random_access(items, tiers_present=False, fill=True)
+    counts = Counter(filled)
+    assert counts[8] == BATCH                       # padded to a full batch by repeats
+    assert all(counts[i] == 1 for i in range(8))    # full buckets untouched
+    assert len(filled) == 8 + BATCH and len(filled) % BATCH == 0
+
+
+def test_e2e_fill_pads_partial_bucket_inline():
+    resolutions = [(512, 512)] * 8 + [(256, 512)] * 1
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+
+    dropped = _run_sorter_inline(items, fill=False)
+    assert Counter(dropped)[8] == 0 and len(dropped) == 8
+
+    filled = _run_sorter_inline(items, fill=True)
+    counts = Counter(filled)
+    assert counts[8] == BATCH
+    assert all(counts[i] == 1 for i in range(8))
+    assert len(filled) == 8 + BATCH and len(filled) % BATCH == 0
+
+
+def test_e2e_fill_pads_multiple_partial_buckets_inline():
+    # Two distinct partial buckets (wide + tall singletons) plus a full square bucket:
+    # fill emits all three, each padded to a full batch, none dropped.
+    resolutions = [(512, 512)] * 4 + [(256, 512)] * 1 + [(512, 256)] * 1
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+
+    filled = _run_sorter_inline(items, fill=True)
+    counts = Counter(filled)
+    assert counts[4] == BATCH and counts[5] == BATCH        # both singletons padded
+    assert all(counts[i] == 1 for i in range(4))            # the full bucket untouched
+    assert len(filled) == 3 * BATCH and len(filled) % BATCH == 0
 
 
 # --------------------------------------------------------------------------- #
