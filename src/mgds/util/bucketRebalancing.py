@@ -371,3 +371,173 @@ def plan_rebalance(
         actions.append(f"repeat {label(rung):>9}: {base} -> {target}")
 
     return RebalancePlan(keep, override, repeat, dict(populations), list(rung_aspects), actions, copies)
+
+
+def _allocate_integer(
+        weights: dict,
+        total: int,
+        caps: dict,
+) -> dict:
+    """Split ``total`` units across keys ~proportional to ``weights``, integer,
+    each ``<= caps[key]``, summing to exactly ``total`` (assumes ``sum(caps) >=
+    total``). Largest-remainder apportionment, then a capacity sweep for any
+    residue left by cap clamping or all-zero weights."""
+    keys = list(weights)
+    alloc = {k: 0 for k in keys}
+    if total <= 0:
+        return alloc
+
+    weight_sum = sum(weights[k] for k in keys)
+    if weight_sum > 0:
+        remainder = {}
+        for k in keys:
+            ideal = total * weights[k] / weight_sum
+            floored = int(ideal)
+            alloc[k] = min(caps[k], floored)
+            remainder[k] = ideal - floored
+        leftover = total - sum(alloc.values())
+        for k in sorted(keys, key=lambda k: (remainder[k], weights[k]), reverse=True):
+            if leftover <= 0:
+                break
+            if alloc[k] < caps[k]:
+                alloc[k] += 1
+                leftover -= 1
+    else:
+        leftover = total
+
+    # residue (cap clamping or zero weights): fill remaining capacity in order
+    if leftover > 0:
+        for k in keys:
+            if leftover <= 0:
+                break
+            take = min(caps[k] - alloc[k], leftover)
+            alloc[k] += take
+            leftover -= take
+
+    return alloc
+
+
+def plan_bucket_sample_selection(
+        bucket_pops: dict,
+        group_budgets: dict,
+        batch_size: int,
+) -> dict:
+    """Decide how many items each ``(group, bucket)`` contributes to an epoch so
+    that **every selected bucket emits only whole batches** -- the bucket-aware,
+    whole-batch-only selection that replaces ``fill_partial_buckets``.
+
+    Args:
+        bucket_pops: ``group -> {bucket_key -> available_count}``, the realized
+            *post-tier* population (after ``keep``/``repeat`` were applied).
+        group_budgets: ``group -> int | None``. An ``int`` is a SAMPLES target
+            (draw ~that many items from the group this epoch); ``None`` means
+            "take all whole batches" (REPEATS / no subset).
+        batch_size: training batch size.
+
+    Returns:
+        ``group -> {bucket_key -> count_to_draw}``. The **per-bucket sum across
+        groups is always a multiple of ``batch_size``** (so cross-concept mixing
+        within a bucket is preserved while every batch stays whole), each cell is
+        ``<= bucket_pops[group][bucket]``, and a bucket whose total available is
+        below ``batch_size`` is excluded entirely (count 0) -- we never pick a
+        bucket that cannot satisfy a full batch. The result is deterministic in
+        the inputs, so the per-bucket batch *count* is stable across epochs even
+        though *which* members are drawn rotates upstream.
+    """
+    groups = list(bucket_pops)
+    buckets = set()
+    for group in groups:
+        buckets.update(bucket_pops[group])
+
+    # desired (real-valued) draw per (group, bucket)
+    desired: dict = {group: {} for group in groups}
+    for group in groups:
+        pops = bucket_pops[group]
+        total = sum(pops.values())
+        budget = group_budgets.get(group)
+        if budget is None:
+            for bucket, count in pops.items():
+                desired[group][bucket] = float(count)
+        else:
+            effective = min(budget, total)
+            for bucket, count in pops.items():
+                desired[group][bucket] = (effective * count / total) if total > 0 else 0.0
+
+    result: dict = {group: {bucket: 0 for bucket in bucket_pops[group]} for group in groups}
+    for bucket in buckets:
+        available = sum(bucket_pops[group].get(bucket, 0) for group in groups)
+        capacity_batches = available // batch_size
+        if capacity_batches == 0:
+            continue  # cannot form a whole batch -> excluded
+        wanted = sum(desired[group].get(bucket, 0.0) for group in groups)
+        batches = min(capacity_batches, round(wanted / batch_size))
+        if batches <= 0:
+            continue
+        target = batches * batch_size
+        weights = {
+            group: desired[group].get(bucket, 0.0)
+            for group in groups
+            if bucket_pops[group].get(bucket, 0) > 0
+        }
+        caps = {group: bucket_pops[group][bucket] for group in weights}
+        for group, count in _allocate_integer(weights, target, caps).items():
+            result[group][bucket] = count
+
+    return result
+
+
+def compose_batch_index_list(
+        cells: dict,
+        budgets: dict,
+        batch_size: int,
+        rand,
+) -> list:
+    """Turn ``(group, bucket) -> [in_index]`` cells into a flat per-sample order
+    of whole batches, shared by both batch sorters so they can never disagree.
+
+    Runs :func:`plan_bucket_sample_selection` to decide each cell's draw, draws
+    that many members (``rand``-shuffled, so *which* members rotate per epoch while
+    the *count* stays deterministic), pools the draws per bucket (preserving
+    cross-concept mixing within a bucket), cuts whole ``batch_size`` batches (each
+    pool is already a batch multiple), shuffles the batch order, and flattens."""
+    bucket_pops: dict = {}
+    for (group, bucket), members in cells.items():
+        bucket_pops.setdefault(group, {})[bucket] = len(members)
+    selection = plan_bucket_sample_selection(bucket_pops, budgets, batch_size)
+
+    by_bucket: dict = {}
+    for (group, bucket), members in cells.items():
+        count = selection.get(group, {}).get(bucket, 0)
+        if count <= 0:
+            continue
+        members = list(members)
+        rand.shuffle(members)
+        by_bucket.setdefault(bucket, []).extend(members[:count])
+
+    batches = []
+    for bucket, pool in by_bucket.items():
+        rand.shuffle(pool)
+        for i in range(len(pool) // batch_size):
+            batches.append(pool[i * batch_size:(i + 1) * batch_size])
+    rand.shuffle(batches)
+
+    index_list: list = []
+    for batch in batches:
+        index_list.extend(batch)
+    return index_list
+
+
+def realized_bucket_batches(
+        selection: dict,
+        batch_size: int,
+) -> dict:
+    """Per-bucket whole-batch count for a :func:`plan_bucket_sample_selection`
+    result: ``bucket_key -> batches``. Because each bucket's cross-group total is
+    a multiple of ``batch_size``, ``total // batch_size`` is exact. The sum of the
+    values is the dataset's optimizer-agnostic ``steps_per_epoch`` (micro-batch
+    count) -- what Phase 178 anatomy reports."""
+    per_bucket: dict = {}
+    for by_bucket in selection.values():
+        for bucket, count in by_bucket.items():
+            per_bucket[bucket] = per_bucket.get(bucket, 0) + count
+    return {bucket: total // batch_size for bucket, total in per_bucket.items() if total > 0}

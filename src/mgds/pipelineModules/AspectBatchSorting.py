@@ -2,6 +2,7 @@ from typing import cast
 
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.SingleVariationRandomAccessPipelineModule import SingleVariationRandomAccessPipelineModule
+from mgds.util.bucketRebalancing import compose_batch_index_list
 
 
 class AspectBatchSorting(
@@ -15,7 +16,8 @@ class AspectBatchSorting(
             batch_size: int,
             keep_in_name: str | None = None,
             repeat_in_name: str | None = None,
-            fill_partial_buckets: bool = False,
+            group_in_name: str | None = None,
+            budget_in_name: str | None = None,
     ):
         super(AspectBatchSorting, self).__init__()
         self.resolution_in_name = resolution_in_name
@@ -25,14 +27,14 @@ class AspectBatchSorting(
         # behavior is identical to upstream (no skips, no duplication).
         self.keep_in_name = keep_in_name
         self.repeat_in_name = repeat_in_name
-        # When True, a bucket's trailing partial batch is padded up to batch_size by
-        # repeating randomly chosen members instead of being dropped. This makes the
-        # fill happen on the *realized* per-epoch population (after upstream balancing
-        # may have resampled a subset), which a once-at-setup rebalance plan cannot
-        # guarantee. Default False preserves upstream drop-last behavior exactly.
-        self.fill_partial_buckets = fill_partial_buckets
+        # Optional balancing inputs for bucket-aware whole-batch selection: a
+        # per-item balancing-group id and a per-item sample budget (SAMPLES target;
+        # a sentinel < 0 means "take all whole batches", i.e. REPEATS / no subset).
+        # When unset every item is one group with a take-all budget, so the result
+        # is plain per-bucket drop-last -- upstream behavior.
+        self.group_in_name = group_in_name
+        self.budget_in_name = budget_in_name
 
-        self.bucket_dict = {}
         self.index_list = []
 
     def length(self) -> int:
@@ -40,78 +42,51 @@ class AspectBatchSorting(
 
     def get_inputs(self) -> list[str]:
         inputs = [self.resolution_in_name] + self.names
-        if self.keep_in_name is not None:
-            inputs.append(self.keep_in_name)
-        if self.repeat_in_name is not None:
-            inputs.append(self.repeat_in_name)
+        for optional in (self.keep_in_name, self.repeat_in_name, self.group_in_name, self.budget_in_name):
+            if optional is not None:
+                inputs.append(optional)
         return inputs
 
     def get_outputs(self) -> list[str]:
         return self.names
 
-    def __shuffle(self) -> list[int]:
-        rand = self._get_rand(self.current_variation)
+    def __group_of(self, variation: int, index: int):
+        if self.group_in_name is None:
+            return 0
+        return self._get_previous_item(variation, self.group_in_name, index)
 
-        bucket_dict = {key: value.copy() for (key, value) in self.bucket_dict.items()}
+    def __budget_of(self, variation: int, index: int) -> int | None:
+        if self.budget_in_name is None:
+            return None
+        budget = self._get_previous_item(variation, self.budget_in_name, index)
+        if budget is None or budget < 0:
+            return None
+        return int(budget)
 
-        # shuffle the samples within each bucket
-        for bucket in bucket_dict.values():
-            rand.shuffle(bucket)
-
-        # reconcile each bucket to a whole number of batches. By default the trailing
-        # partial batch is dropped (upstream drop-last). With fill_partial_buckets, a
-        # non-empty partial batch is instead padded up to batch_size by repeating
-        # randomly chosen members, so a sparse bucket still trains every epoch rather
-        # than being silently discarded -- the fill is applied to the realized
-        # per-epoch population, which a once-at-setup plan cannot guarantee.
-        for bucket in bucket_dict.values():
-            remainder = len(bucket) % self.batch_size
-            if remainder == 0:
-                continue
-            if self.fill_partial_buckets and bucket:
-                bucket.extend(rand.choices(bucket, k=self.batch_size - remainder))
-            else:
-                del bucket[len(bucket) - remainder:]
-
-        # generate a shuffled list of batches over the reconciled buckets, in the
-        # format (resolution, batch index within resolution)
-        batches = []
-        for bucket_key, bucket in bucket_dict.items():
-            for i in range(len(bucket) // self.batch_size):
-                batches.append((bucket_key, i))
-        rand.shuffle(batches)
-
-        # flatten into the final per-sample order
-        index_list = []
-        for bucket_key, bucket_index in batches:
-            start = bucket_index * self.batch_size
-            index_list.extend(bucket_dict[bucket_key][start:start + self.batch_size])
-
-        return index_list
-
-    def __sort_resolutions(self, variation: int):
-        # sort samples into dict of lists, with key = resolution. Items tagged
-        # keep=False (drop) are skipped; items tagged repeat>1 are appended that
-        # many times (identical oversampling) so the rung reaches a full batch.
-        self.bucket_dict = {}
-        for index in range(self._get_previous_length(self.resolution_in_name)):
+    def __cells(self, variation: int):
+        """Group the post-tier population into ``(group, bucket) -> [in_index]``
+        cells (drop ``keep=False``, expand ``repeat>1``), and collect each group's
+        sample budget."""
+        cells: dict = {}
+        budgets: dict = {}
+        for index in range(cast(int, self._get_previous_length(self.resolution_in_name))):
             if self.keep_in_name is not None and \
-                    not self._get_previous_item(self.current_variation, self.keep_in_name, index):
+                    not self._get_previous_item(variation, self.keep_in_name, index):
                 continue
-
-            resolution = self._get_previous_item(self.current_variation, self.resolution_in_name, index)
-
+            bucket = self._get_previous_item(variation, self.resolution_in_name, index)
+            group = self.__group_of(variation, index)
+            if group not in budgets:
+                budgets[group] = self.__budget_of(variation, index)
             repeat = 1
             if self.repeat_in_name is not None:
-                repeat = max(1, cast(int, self._get_previous_item(self.current_variation, self.repeat_in_name, index)))
-
-            bucket = self.bucket_dict.setdefault(resolution, [])
-            bucket.extend([index] * repeat)
+                repeat = max(1, cast(int, self._get_previous_item(variation, self.repeat_in_name, index)))
+            cell = cells.setdefault((group, bucket), [])
+            cell.extend([index] * repeat)
+        return cells, budgets
 
     def start(self, variation: int):
-        self.__sort_resolutions(variation)
-
-        self.index_list = self.__shuffle()
+        cells, budgets = self.__cells(variation)
+        self.index_list = compose_batch_index_list(cells, budgets, self.batch_size, self._get_rand(variation))
 
     def get_item(self, index: int, requested_name: str = None) -> dict:
         index = self.index_list[index]

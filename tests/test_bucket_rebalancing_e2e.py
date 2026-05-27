@@ -93,28 +93,36 @@ def _run_bucketing(store, tiers, capture=False):
     return module, items, buf.getvalue()
 
 
-def _run_sorter_random_access(items, tiers_present=True, fill=False):
-    """Drive AspectBatchSorting over the AspectBucketing outputs; return index_list."""
+def _run_sorter_random_access(items, tiers_present=True, groups=None, budgets=None, variation=0):
+    """Drive AspectBatchSorting over the AspectBucketing outputs; return index_list.
+
+    ``groups`` (per-item group id) + ``budgets`` (per-item sample budget, <0 =
+    take-all) opt the sorter into bucket-aware whole-batch selection."""
     sorter_store = {
         "crop_resolution": [it["crop_resolution"] for it in items],
         "bucket_keep": [it["bucket_keep"] for it in items],
         "bucket_repeat": [it["bucket_repeat"] for it in items],
     }
+    if groups is not None:
+        sorter_store["bucket_group"] = list(groups)
+    if budgets is not None:
+        sorter_store["bucket_budget"] = list(budgets)
     sorter = AspectBatchSorting(
         resolution_in_name="crop_resolution",
         names=[],
         batch_size=BATCH,
         keep_in_name="bucket_keep" if tiers_present else None,
         repeat_in_name="bucket_repeat" if tiers_present else None,
-        fill_partial_buckets=fill,
+        group_in_name="bucket_group" if groups is not None else None,
+        budget_in_name="bucket_budget" if budgets is not None else None,
     )
     _patch_io(sorter, sorter_store)
-    sorter.current_variation = 0
-    sorter.start(0)
+    sorter.current_variation = variation
+    sorter.start(variation)
     return sorter.index_list
 
 
-def _run_sorter_inline(items, fill=False):
+def _run_sorter_inline(items, groups=None, budgets=None, variation=0):
     """Drive InlineAspectBatchSorting; return the flat list of emitted in-indices."""
     n = len(items)
     sorter_store = {
@@ -124,17 +132,22 @@ def _run_sorter_inline(items, fill=False):
         # a data field so get_next_item has something to carry + a stable identity
         "idx": list(range(n)),
     }
+    if groups is not None:
+        sorter_store["bucket_group"] = list(groups)
+    if budgets is not None:
+        sorter_store["bucket_budget"] = list(budgets)
     sorter = InlineAspectBatchSorting(
         resolution_in_name="crop_resolution",
         names=["idx"],
         batch_size=BATCH,
         keep_in_name="bucket_keep",
         repeat_in_name="bucket_repeat",
-        fill_partial_buckets=fill,
+        group_in_name="bucket_group" if groups is not None else None,
+        budget_in_name="bucket_budget" if budgets is not None else None,
     )
     _patch_io(sorter, sorter_store)
-    sorter.current_variation = 0
-    sorter.start(0, 0)
+    sorter.current_variation = variation
+    sorter.start(variation, 0)
     emitted = []
     while sorter.has_next():
         emitted.append(sorter.get_next_item()["idx"])
@@ -225,55 +238,81 @@ def test_e2e_disabled_tags_reproduce_upstream_drop():
 
 
 # --------------------------------------------------------------------------- #
-# Scenario: fill_partial_buckets pads the realized partial batch instead of
-# drop-lasting it (the realized-population fix for SAMPLES balancing).
+# Scenario: bucket-aware whole-batch SAMPLES selection (replaces fill_partial).
+# A single concept (group 0) with a SAMPLES budget drawn across two well-filled
+# buckets + one sub-batch bucket. The sorter must emit only whole batches, never
+# touch the sub-batch bucket, and emit a *stable count* every epoch.
 # --------------------------------------------------------------------------- #
 
-def test_e2e_fill_pads_partial_bucket_random_access():
-    # A lone wide image forms a sub-batch bucket. fill_partial_buckets pads it up to a
-    # full batch (repeating it) rather than dropping it, so it still trains. This is
-    # what keeps every epoch's batch count stable when SAMPLES balancing feeds the
-    # sorter a different subset each epoch.
+def _samples_scenario():
+    # 20 square + 12 tall (both fill many batches) + 2 wide (sub-batch, must be
+    # excluded -- never padded). One group, SAMPLES budget 16.
+    resolutions = [(512, 512)] * 20 + [(512, 256)] * 12 + [(256, 512)] * 2
+    n = len(resolutions)
+    groups = [0] * n
+    budgets = [16] * n  # SAMPLES target for the (single) group
+    return resolutions, groups, budgets
+
+
+def test_e2e_samples_selection_whole_batches_only_random_access():
+    resolutions, groups, budgets = _samples_scenario()
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+    index_list = _run_sorter_random_access(items, tiers_present=False, groups=groups, budgets=budgets)
+
+    by_bucket = Counter(items[i]["crop_resolution"] for i in index_list)
+    # every emitted bucket is a whole number of batches
+    assert all(count % BATCH == 0 for count in by_bucket.values())
+    # the 2 wide images form a sub-batch bucket -> never selected (no padding)
+    wide_crop = items[32]["crop_resolution"]
+    assert by_bucket.get(wide_crop, 0) == 0
+    assert 32 not in index_list and 33 not in index_list
+    # total is batch-aligned and near the budget (rounded to batch boundaries)
+    assert len(index_list) % BATCH == 0
+    assert 8 <= len(index_list) <= 24
+
+
+def test_e2e_samples_selection_stable_count_across_epochs():
+    # The bug fill_partial papered over: per-epoch batch count must NOT wobble.
+    resolutions, groups, budgets = _samples_scenario()
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+
+    runs = [
+        _run_sorter_random_access(items, tiers_present=False, groups=groups, budgets=budgets, variation=v)
+        for v in range(4)
+    ]
+    lengths = {len(r) for r in runs}
+    assert len(lengths) == 1, f"batch count wobbled across epochs: {lengths}"
+    # per-bucket batch counts are stable too, even though membership rotates
+    per_bucket = [Counter(items[i]["crop_resolution"] for i in r) for r in runs]
+    assert all(pb == per_bucket[0] for pb in per_bucket)
+    # membership actually rotates (not the identical selection every epoch)
+    assert len({tuple(sorted(r)) for r in runs}) > 1
+
+
+def test_e2e_samples_selection_whole_batches_only_inline():
+    resolutions, groups, budgets = _samples_scenario()
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+    emitted = _run_sorter_inline(items, groups=groups, budgets=budgets)
+
+    by_bucket = Counter(items[i]["crop_resolution"] for i in emitted)
+    assert all(count % BATCH == 0 for count in by_bucket.values())
+    wide_crop = items[32]["crop_resolution"]
+    assert by_bucket.get(wide_crop, 0) == 0
+    assert len(emitted) % BATCH == 0
+
+
+def test_e2e_take_all_budget_matches_drop_last():
+    # budget < 0 ("take all whole batches") reproduces plain drop-last: the lone
+    # wide singleton is dropped, the 8 square form two batches.
     resolutions = [(512, 512)] * 8 + [(256, 512)] * 1
     _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
-
-    # drop mode (default) discards the singleton, exactly like upstream
-    dropped = _run_sorter_random_access(items, tiers_present=False, fill=False)
-    assert Counter(dropped)[8] == 0 and len(dropped) == 8
-
-    # fill mode pads the singleton's bucket to a full batch; nothing dropped
-    filled = _run_sorter_random_access(items, tiers_present=False, fill=True)
-    counts = Counter(filled)
-    assert counts[8] == BATCH                       # padded to a full batch by repeats
-    assert all(counts[i] == 1 for i in range(8))    # full buckets untouched
-    assert len(filled) == 8 + BATCH and len(filled) % BATCH == 0
-
-
-def test_e2e_fill_pads_partial_bucket_inline():
-    resolutions = [(512, 512)] * 8 + [(256, 512)] * 1
-    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
-
-    dropped = _run_sorter_inline(items, fill=False)
-    assert Counter(dropped)[8] == 0 and len(dropped) == 8
-
-    filled = _run_sorter_inline(items, fill=True)
-    counts = Counter(filled)
-    assert counts[8] == BATCH
-    assert all(counts[i] == 1 for i in range(8))
-    assert len(filled) == 8 + BATCH and len(filled) % BATCH == 0
-
-
-def test_e2e_fill_pads_multiple_partial_buckets_inline():
-    # Two distinct partial buckets (wide + tall singletons) plus a full square bucket:
-    # fill emits all three, each padded to a full batch, none dropped.
-    resolutions = [(512, 512)] * 4 + [(256, 512)] * 1 + [(512, 256)] * 1
-    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
-
-    filled = _run_sorter_inline(items, fill=True)
-    counts = Counter(filled)
-    assert counts[4] == BATCH and counts[5] == BATCH        # both singletons padded
-    assert all(counts[i] == 1 for i in range(4))            # the full bucket untouched
-    assert len(filled) == 3 * BATCH and len(filled) % BATCH == 0
+    n = len(resolutions)
+    index_list = _run_sorter_random_access(
+        items, tiers_present=False, groups=[0] * n, budgets=[-1] * n
+    )
+    counts = Counter(index_list)
+    assert 8 not in counts            # sub-batch singleton excluded
+    assert len(index_list) == 8
 
 
 # --------------------------------------------------------------------------- #
