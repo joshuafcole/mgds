@@ -18,6 +18,8 @@ class VariationSorting(
             balancing_strategy_in_name: str | None = None,
             variations_group_in_name: str | list[str] | None = None,
             group_enabled_in_name: str | None = None,
+            group_out_name: str | None = None,
+            budget_out_name: str | None = None,
     ):
         super(VariationSorting, self).__init__()
 
@@ -29,6 +31,17 @@ class VariationSorting(
             [variations_group_in_name] if isinstance(variations_group_in_name, str) else variations_group_in_name
 
         self.group_enabled_in_name = group_enabled_in_name
+
+        # When set, emit per-item tags the batch sorter uses for bucket-aware
+        # whole-batch SAMPLES selection: a stable integer balancing-group id and a
+        # sample budget (the SAMPLES target; -1 == "take all whole batches", i.e.
+        # REPEATS / no subset). SAMPLES groups now pass their *full* population
+        # downstream (the sorter does the budgeted draw), so the per-epoch subset is
+        # no longer taken here.
+        self.group_out_name = group_out_name
+        self.budget_out_name = budget_out_name
+        self.group_ids = {}
+        self.group_budgets = {}
 
         self.variations_initialized = False
 
@@ -46,7 +59,12 @@ class VariationSorting(
             + [self.group_enabled_in_name] if self.balancing_in_name else []
 
     def get_outputs(self) -> list[str]:
-        return self.names
+        outputs = list(self.names)
+        if self.group_out_name is not None:
+            outputs.append(self.group_out_name)
+        if self.budget_out_name is not None:
+            outputs.append(self.budget_out_name)
+        return outputs
 
     def __string_key(self, data: list[Any]) -> str:
         json_data = json.dumps(data, sort_keys=True, ensure_ascii=True, separators=(',', ':'), indent=None)
@@ -87,22 +105,32 @@ class VariationSorting(
                     group_balancing_strategy[group_key] = balancing_strategy
 
             group_output_samples = {}
+            group_budgets = {}
             for group_key, balancing in group_balancing.items():
                 balancing_strategy = group_balancing_strategy[group_key]
                 if balancing_strategy == 'REPEATS':
                     group_output_samples[group_key] = int(math.floor(len(group_indices[group_key]) * balancing))
+                    group_budgets[group_key] = -1
                 if balancing_strategy == 'SAMPLES':
-                    group_output_samples[group_key] = int(balancing)
+                    # Pass the full population downstream and let the batch sorter do
+                    # the bucket-aware whole-batch draw (the count comes from the
+                    # emitted budget tag), instead of taking a bucket-blind subset here.
+                    group_output_samples[group_key] = len(group_indices[group_key])
+                    group_budgets[group_key] = int(balancing)
         else:
             first_previous_name = self.names[0]
 
             group_indices = {'': [in_index for in_index in range(self._get_previous_length(first_previous_name))]}
             group_output_samples = {'': len(group_indices[''])}
+            group_budgets = {'': -1}
 
         self.aggregate_cache = {}
 
         self.group_indices = group_indices
         self.group_output_samples = group_output_samples
+        # stable per-group id + budget for the sorter's bucket-aware selection
+        self.group_budgets = group_budgets
+        self.group_ids = {group_key: i for i, group_key in enumerate(sorted(group_output_samples))}
 
         self.variations_initialized = True
 
@@ -127,6 +155,10 @@ class VariationSorting(
 
     def get_item(self, variation:int, index: int, requested_name: str = None) -> dict:
         group_key, in_variation, group_index, in_index = self.__get_input_index(variation, index)
+        if requested_name == self.group_out_name:
+            return {requested_name: self.group_ids[group_key]}
+        if requested_name == self.budget_out_name:
+            return {requested_name: self.group_budgets[group_key]}
         value = self._get_previous_item(variation, requested_name, in_index)
         return {
             requested_name: value

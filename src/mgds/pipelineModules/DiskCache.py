@@ -118,7 +118,10 @@ class DiskCache(
                 if balancing_strategy == 'REPEATS':
                     group_output_samples[group_key] = int(math.floor(len(group_indices[group_key]) * balancing))
                 if balancing_strategy == 'SAMPLES':
-                    group_output_samples[group_key] = int(balancing)
+                    # Emit the full population so the batch sorter can perform the
+                    # bucket-aware whole-batch SAMPLES draw (see VariationSorting /
+                    # AspectBatchSorting). The per-epoch subset is no longer taken here.
+                    group_output_samples[group_key] = len(group_indices[group_key])
         else:
             first_previous_name = self.split_names[0] if len(self.split_names) > 0 else self.aggregate_names[0]
 

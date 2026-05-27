@@ -23,6 +23,7 @@ from mgds.pipelineModules.AspectBatchSorting import AspectBatchSorting
 from mgds.pipelineModules.AspectBucketing import AspectBucketing
 from mgds.pipelineModules.AspectBucketRebalance import AspectBucketRebalance
 from mgds.pipelineModules.InlineAspectBatchSorting import InlineAspectBatchSorting
+from mgds.pipelineModules.VariationSorting import VariationSorting
 from mgds.util.bucketRebalancing import BORROW, BORROW_COPY, BucketTier
 
 QUANT = 64
@@ -313,6 +314,71 @@ def test_e2e_take_all_budget_matches_drop_last():
     counts = Counter(index_list)
     assert 8 not in counts            # sub-batch singleton excluded
     assert len(index_list) == 8
+
+
+# --------------------------------------------------------------------------- #
+# VariationSorting now emits the group id + budget the sorter consumes, and
+# passes a SAMPLES group's FULL population downstream (the sorter does the draw).
+# --------------------------------------------------------------------------- #
+
+def _variation_store(n, balancing, strategy, path="/a"):
+    return {
+        "idx": list(range(n)),
+        "concept.balancing": [balancing] * n,
+        "concept.balancing_strategy": [strategy] * n,
+        "concept.path": [path] * n,
+        "concept.enabled": [True] * n,
+    }
+
+
+def _make_variation_sorting(store):
+    vs = VariationSorting(
+        names=["idx"],
+        balancing_in_name="concept.balancing",
+        balancing_strategy_in_name="concept.balancing_strategy",
+        variations_group_in_name=["concept.path"],
+        group_enabled_in_name="concept.enabled",
+        group_out_name="bucket_group",
+        budget_out_name="bucket_budget",
+    )
+    _patch_io(vs, store)
+    vs.current_variation = 0
+    vs.start(0)
+    return vs
+
+
+def test_e2e_variation_sorting_samples_emits_full_population_and_budget():
+    n = 10
+    vs = _make_variation_sorting(_variation_store(n, 4.0, "SAMPLES"))
+    # SAMPLES no longer subsets here -- the full population flows to the sorter
+    assert vs.length() == n
+    groups = [vs.get_item(0, i, "bucket_group")["bucket_group"] for i in range(n)]
+    budgets = [vs.get_item(0, i, "bucket_budget")["bucket_budget"] for i in range(n)]
+    assert set(groups) == {0}      # single concept -> group id 0
+    assert set(budgets) == {4}     # SAMPLES target emitted as the budget tag
+    # carried names still pass through untouched
+    assert sorted(vs.get_item(0, i, "idx")["idx"] for i in range(n)) == list(range(n))
+
+
+def test_e2e_variation_sorting_repeats_budget_is_take_all():
+    n = 5
+    vs = _make_variation_sorting(_variation_store(n, 2.0, "REPEATS"))
+    assert vs.length() == 10  # REPEATS still materializes floor(n * balancing)
+    budgets = {vs.get_item(0, i, "bucket_budget")["bucket_budget"] for i in range(vs.length())}
+    assert budgets == {-1}    # take-all sentinel -> sorter drop-lasts
+
+
+def test_e2e_variation_sorting_distinct_groups_get_distinct_ids():
+    store = {
+        "idx": list(range(6)),
+        "concept.balancing": [3.0] * 6,
+        "concept.balancing_strategy": ["SAMPLES"] * 6,
+        "concept.path": ["/a", "/a", "/a", "/b", "/b", "/b"],
+        "concept.enabled": [True] * 6,
+    }
+    vs = _make_variation_sorting(store)
+    groups = {vs.get_item(0, i, "bucket_group")["bucket_group"] for i in range(vs.length())}
+    assert groups == {0, 1}   # two concepts -> two stable group ids
 
 
 # --------------------------------------------------------------------------- #
