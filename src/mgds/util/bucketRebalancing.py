@@ -524,6 +524,29 @@ def compose_batch_index_list(
     index_list: list = []
     for batch in batches:
         index_list.extend(batch)
+
+    # [BUCKET-DIAG] TEMPORARY (remove after step-count reconciliation): the real
+    # per-epoch batch shape at the single shared chokepoint, so a live run can be
+    # diffed against the anatomy prediction's [BUCKET-DIAG] anatomy line. ``bucket_pops``
+    # here is the population AFTER tier keep/repeat AND VariationSorting balancing; the
+    # anatomy applies those in the opposite order, so a per-bucket mismatch localizes
+    # the divergence. Wrapped — diagnostics must never break a training run.
+    try:
+        _batches_by_bucket = {str(b): len(p) // batch_size for b, p in sorted(by_bucket.items(), key=lambda kv: str(kv[0]))}
+        _selected_pop = {str(b): len(p) for b, p in sorted(by_bucket.items(), key=lambda kv: str(kv[0]))}
+        print(
+            f"[BUCKET-DIAG] compose bs={batch_size}"
+            f" steps_per_epoch={len(index_list) // batch_size}"
+            f" cells={len(cells)}"
+            f" bucket_pops={bucket_pops}"
+            f" budgets={budgets}"
+            f" selected_pop_by_bucket={_selected_pop}"
+            f" batches_by_bucket={_batches_by_bucket}",
+            flush=True,
+        )
+    except Exception as _diag_err:  # pragma: no cover - diagnostics only
+        print(f"[BUCKET-DIAG] compose log failed: {_diag_err}", flush=True)
+
     return index_list
 
 

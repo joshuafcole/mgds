@@ -132,6 +132,23 @@ class VariationSorting(
         self.group_budgets = group_budgets
         self.group_ids = {group_key: i for i, group_key in enumerate(sorted(group_output_samples))}
 
+        # [BUCKET-DIAG] TEMPORARY (remove after step-count reconciliation): how concept
+        # balancing expands/subsets each group (REPEATS -> floor(in*balancing)), the
+        # upstream of the bucket batch shape. This re-expansion happens AFTER the tier
+        # batch-alignment, the suspected source of the prediction-vs-run step gap.
+        try:
+            _diag = {
+                self.group_ids[gk]: {
+                    "in": len(group_indices[gk]),
+                    "out": group_output_samples[gk],
+                    "budget": group_budgets[gk],
+                }
+                for gk in sorted(group_output_samples)
+            }
+            print(f"[BUCKET-DIAG] VariationSorting groups(id->in/out/budget)={_diag}", flush=True)
+        except Exception as _diag_err:  # pragma: no cover - diagnostics only
+            print(f"[BUCKET-DIAG] VariationSorting log failed: {_diag_err}", flush=True)
+
         self.variations_initialized = True
 
     def __get_input_index(self, out_variation: int, out_index: int) -> (str, int, int):
