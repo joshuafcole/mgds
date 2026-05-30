@@ -5,6 +5,19 @@ from mgds.pipelineModuleTypes.RandomAccessPipelineModule import RandomAccessPipe
 
 from typing import Callable
 
+import os
+
+# Opt-in diagnostics: set ``MGDS_TOKENIZE_DEBUG=N`` to print every Nth item's
+# resolved caption text + token shape as it passes through tokenization. This is
+# the earliest place the trigger word's presence can be confirmed in the data
+# flow — if the trigger isn't in ``text`` here, LoadText returned '' or DropTags
+# stripped it upstream, and no downstream token id can ever carry it.
+try:
+    _MGDS_TOK_DEBUG_EVERY = int(os.environ.get("MGDS_TOKENIZE_DEBUG", "0") or "0")
+except ValueError:
+    _MGDS_TOK_DEBUG_EVERY = 0
+_mgds_tok_debug_counter = 0
+
 
 class Tokenize(
     PipelineModule,
@@ -74,6 +87,18 @@ class Tokenize(
 
         tokens = tokens.squeeze(dim=0)
         mask = mask.squeeze(dim=0)
+
+        if _MGDS_TOK_DEBUG_EVERY > 0:
+            global _mgds_tok_debug_counter
+            _mgds_tok_debug_counter += 1
+            if _mgds_tok_debug_counter % _MGDS_TOK_DEBUG_EVERY == 0:
+                snippet = (text or "").replace("\n", "\\n")[:200]
+                print(
+                    f"[MGDS-TOK] out={self.tokens_out_name} idx={index} "
+                    f"non_pad={int((mask != 0).sum())} len={tokens.shape[-1]} "
+                    f"text='{snippet}'",
+                    flush=True,
+                )
 
         #unmask n tokens:
         if self.expand_mask > 0:
