@@ -12,6 +12,7 @@ from mgds.util.bucketRebalancing import (
     RebalancePlan,
     build_bucket_resolutions,
     format_histogram,
+    nearest_rung_resolution,
     plan_rebalance,
     quantize_resolution,
 )
@@ -43,6 +44,7 @@ class AspectBucketing(
             keep_out_name: str | None = None,
             repeat_out_name: str | None = None,
             override_aspect_in_name: str | None = None,
+            resolution_mode: str = "split",
     ):
         super(AspectBucketing, self).__init__()
 
@@ -73,6 +75,15 @@ class AspectBucketing(
         # just snaps to the supplied aspect (used for borrow-copy, whose duplicate
         # rows can only be minted upstream). None => self-plan from min_bucket_tiers.
         self.override_aspect_in_name = override_aspect_in_name
+
+        # Multi-resolution budget selection. "split" (default, upstream behavior):
+        # each image picks ONE budget at random, seeded per (variation, index) -- so a
+        # single epoch scatters an aspect rung across all budgets, fragmenting small
+        # datasets into sub-batch buckets. "rotate": the whole epoch trains at one
+        # budget (seeded per variation, not per index), rotating as the variation
+        # advances -> no within-epoch fragmentation, constant steps/epoch, multi-scale
+        # coverage over the run. Aspect-rung membership is budget-invariant either way.
+        self.resolution_mode = resolution_mode
 
         self.bucket_resolutions = {}
         self.bucket_aspects = {}
@@ -120,9 +131,10 @@ class AspectBucketing(
         return build_bucket_resolutions(target_resolutions, self.quantization, self.bucket_aspect_tolerance)
 
     def __get_bucket(self, aspect: float, target_resolution: int) -> tuple[int, int]:
-        bucket_aspects = cast(np.ndarray, self.bucket_aspects[target_resolution])
-        bucket_index = np.argmin(abs(bucket_aspects - aspect))
-        return self.bucket_resolutions[target_resolution][bucket_index]
+        # Single source of truth for the aspect->crop snap (shared with predictors).
+        return nearest_rung_resolution(
+            aspect, target_resolution, self.bucket_resolutions, self.bucket_aspects
+        )
 
     @staticmethod
     def __is_fixed_resolution(target_resolutions: str) -> bool:
@@ -283,7 +295,14 @@ class AspectBucketing(
         else:
             target_resolutions = [int(res.strip()) for res in target_resolutions.split(',')]
 
-            budget = rand.choice(target_resolutions)
+            if self.resolution_mode == "rotate" and len(target_resolutions) > 1:
+                # One budget for the whole epoch: seed per-variation (index defaults
+                # to -1), so every row in the epoch picks the same budget -> the aspect
+                # rung is not split across budgets (no sub-batch fragmentation). The
+                # choice rotates as the variation advances across epochs.
+                budget = self._get_rand(variation).choice(target_resolutions)
+            else:
+                budget = rand.choice(target_resolutions)
             # Honor a planned rung override (donate / borrow-move / borrow-copy
             # duplicate); otherwise snap to the bucket nearest the image's native
             # aspect, as upstream does. The override comes from an upstream planner

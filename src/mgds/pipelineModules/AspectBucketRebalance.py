@@ -1,7 +1,5 @@
-import os
 from typing import Any, cast
 
-from PIL import Image
 from tqdm import tqdm
 
 from mgds.PipelineModule import PipelineModule
@@ -14,10 +12,7 @@ from mgds.util.bucketRebalancing import (
     plan_rebalance,
     reference_rung_aspects,
 )
-
-# EXIF orientation tag; values 5..8 are 90/270-degree rotations that swap W and H.
-_EXIF_ORIENTATION_TAG = 0x0112
-_EXIF_SWAP_ORIENTATIONS = frozenset({5, 6, 7, 8})
+from mgds.util.imageAspect import read_image_aspect
 
 
 class AspectBucketRebalance(
@@ -150,24 +145,12 @@ class AspectBucketRebalance(
         return sorted(budgets)
 
     def __read_aspect(self, path: str) -> float | None:
-        """EXIF-corrected height/width read from the file header, or None.
+        """EXIF-corrected height/width from the file header (shared reader), or None.
 
         Returns None for non-image extensions and unreadable files; such rows are
         excluded from rebalancing and pass through untouched.
         """
-        if os.path.splitext(path)[1].lower() not in self.image_extensions:
-            return None
-        try:
-            with Image.open(path) as img:
-                width, height = img.size
-                orientation = img.getexif().get(_EXIF_ORIENTATION_TAG, 1)
-            if orientation in _EXIF_SWAP_ORIENTATIONS:
-                width, height = height, width
-            if width <= 0 or height <= 0:
-                return None
-            return height / width
-        except Exception:  # noqa: BLE001 -- a bad file simply opts out of rebalancing
-            return None
+        return read_image_aspect(path, self.image_extensions)
 
     def start(self, variation: int):
         n = cast(int, self._get_previous_length(self.path_in_name))

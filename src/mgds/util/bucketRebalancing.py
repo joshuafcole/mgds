@@ -191,6 +191,24 @@ def build_bucket_resolutions(
     return resolutions_by_budget, aspects_by_budget
 
 
+def nearest_rung_resolution(
+        aspect: float,
+        budget: int,
+        resolutions_by_budget: dict[int, list[tuple[int, int]]],
+        aspects_by_budget: dict[int, list[float]],
+) -> tuple[int, int]:
+    """The crop ``(height, width)`` for ``aspect`` at ``budget`` -- the nearest rung.
+
+    The single source of truth for snapping an aspect to a concrete crop bucket,
+    shared by ``AspectBucketing.__get_bucket`` (training) and external predictors
+    (the rehearsal anatomy), so they can never disagree. Tie-breaks on the lowest
+    rung index, matching ``numpy.argmin``. ``aspects_by_budget[budget]`` may be a
+    plain list or a numpy array.
+    """
+    index = assign_nearest_rung(aspect, aspects_by_budget[budget])
+    return resolutions_by_budget[budget][index]
+
+
 def reference_rung_aspects(aspects_by_budget: dict[int, list[float]]) -> list[float]:
     """The canonical rung aspects: those of the largest budget (least quantization
     distortion). Rung membership is budget-invariant, so the choice is immaterial
