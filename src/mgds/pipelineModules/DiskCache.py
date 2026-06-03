@@ -3,11 +3,13 @@ import hashlib
 import json
 import math
 import os
+import time
 from typing import Any, Callable
 
 import torch
 from tqdm import tqdm
 
+from mgds.perf_probe import perf
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.SingleVariationRandomAccessPipelineModule import SingleVariationRandomAccessPipelineModule
 
@@ -196,6 +198,7 @@ class DiskCache(
                         f"group {group_number}/{total_groups}, variation {in_variation + 1}/{variations}, {size} items"
                     )
 
+                    __cache_t0 = time.perf_counter()
                     with tqdm(total=size, smoothing=0.1, desc=f'caching {self.cache_label}') as bar:
                         def fn(group_index, in_index, in_variation, current_device):
                             #preserve current device for multi-GPU, which is thread-local in torch:
@@ -232,6 +235,10 @@ class DiskCache(
                             bar.update(1)
 
                     torch.save(aggregate_cache, os.path.realpath(os.path.join(cache_dir, 'aggregate.pt')))
+                    perf.cache_variation(
+                        self.cache_label, group_number, in_variation, size,
+                        time.perf_counter() - __cache_t0,
+                    )
 
                 if self.aggregate_cache[group_key][in_variation] is None:
                     self.aggregate_cache[group_key][in_variation] = \
