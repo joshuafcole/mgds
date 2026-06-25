@@ -45,10 +45,15 @@ class AspectBucketing(
             repeat_out_name: str | None = None,
             override_aspect_in_name: str | None = None,
             resolution_mode: str = "split",
+            max_resolution: int | None = None,
     ):
         super(AspectBucketing, self).__init__()
 
         self.quantization = quantization
+        # Hard cap on a bucket's longest edge (pixels, None => uncapped). Keeps
+        # extreme aspect rungs within the model's positional-embedding range; see
+        # build_bucket_resolutions / clamp_resolution_to_max.
+        self.max_resolution = max_resolution
         self.resolution_in_name = resolution_in_name
 
         self.target_resolutions_in_name = target_resolution_in_name
@@ -128,7 +133,9 @@ class AspectBucketing(
     ) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[float]]]:
         # Delegate to the shared ladder builder so the rebalancing planner and this
         # module agree, bit-for-bit, on which rung an image lands in.
-        return build_bucket_resolutions(target_resolutions, self.quantization, self.bucket_aspect_tolerance)
+        return build_bucket_resolutions(
+            target_resolutions, self.quantization, self.bucket_aspect_tolerance, self.max_resolution
+        )
 
     def __get_bucket(self, aspect: float, target_resolution: int) -> tuple[int, int]:
         # Single source of truth for the aspect->crop snap (shared with predictors).

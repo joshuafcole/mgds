@@ -61,6 +61,7 @@ class AspectBucketRebalance(
             keep_out_name: str,
             repeat_out_name: str,
             override_aspect_out_name: str,
+            max_resolution: int | None = None,
     ):
         super(AspectBucketRebalance, self).__init__()
 
@@ -71,6 +72,9 @@ class AspectBucketRebalance(
         self.target_resolutions_override_in_name = target_resolutions_override_in_name
 
         self.quantization = quantization
+        # Must match AspectBucketing.max_resolution so both agree on rung membership
+        # after capping (build_bucket_resolutions is the shared source of truth).
+        self.max_resolution = max_resolution
         self.bucket_aspect_tolerance = max(0.0, bucket_aspect_tolerance)
         self.batch_size = max(1, batch_size)
         self.min_bucket_tiers = list(min_bucket_tiers) if min_bucket_tiers else []
@@ -162,7 +166,9 @@ class AspectBucketRebalance(
         self._override = [None] * n
 
         rung_aspects = reference_rung_aspects(
-            build_bucket_resolutions(self.__collect_budgets(variation), self.quantization, self.bucket_aspect_tolerance)[1]
+            build_bucket_resolutions(
+                self.__collect_budgets(variation), self.quantization, self.bucket_aspect_tolerance, self.max_resolution
+            )[1]
         )
         if not rung_aspects:
             # only fixed WxH resolutions: nothing to bucket / rebalance

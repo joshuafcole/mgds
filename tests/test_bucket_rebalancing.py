@@ -16,6 +16,8 @@ from mgds.util.bucketRebalancing import (
     BucketTier,
     assign_nearest_rung,
     batch_aligned_target,
+    build_bucket_resolutions,
+    clamp_resolution_to_max,
     format_aspect,
     format_histogram,
     plan_bucket_sample_selection,
@@ -358,6 +360,43 @@ def test_format_histogram_renders_rows_sorted_by_aspect():
 
 def test_format_histogram_empty():
     assert "no populated buckets" in format_histogram({}, [])
+
+
+# --------------------------------------------------------------------------- #
+# max_resolution cap (clamp extreme aspect rungs to a model's positional range)
+# --------------------------------------------------------------------------- #
+
+def test_clamp_resolution_within_cap_is_identity():
+    res = (1024.0, 1536.0)
+    assert clamp_resolution_to_max(res, 2048) is res
+
+
+def test_clamp_resolution_scales_down_preserving_aspect():
+    # 2176-wide bucket (the Cosmos/Anima crash case) capped at 2048
+    h, w = clamp_resolution_to_max((1088.0, 2176.0), 2048)
+    assert max(h, w) == 2048
+    assert abs((w / h) - 2.0) < 1e-9  # aspect preserved
+
+
+def test_build_bucket_resolutions_caps_long_edge():
+    # Without a cap the 1536 budget produces buckets whose long edge exceeds 2048;
+    # with the cap none may (this is exactly what overran the Cosmos RoPE table).
+    uncapped, _ = build_bucket_resolutions([1536], quantization=64, aspect_tolerance=0.0)
+    assert any(max(r) > 2048 for r in uncapped[1536])
+
+    capped, _ = build_bucket_resolutions([1536], quantization=64, aspect_tolerance=0.0, max_resolution=2048)
+    assert all(max(r) <= 2048 for r in capped[1536])
+    # cap is a multiple of quantization, so capped edges land exactly on it
+    assert max(max(r) for r in capped[1536]) == 2048
+    # every dim stays quantization-aligned (latent-patch safe)
+    assert all(h % 64 == 0 and w % 64 == 0 for h, w in capped[1536])
+
+
+def test_build_bucket_resolutions_uncapped_unchanged():
+    # Default (no cap) must reproduce prior behavior bit-for-bit.
+    a, _ = build_bucket_resolutions([1024], quantization=64, aspect_tolerance=0.0)
+    b, _ = build_bucket_resolutions([1024], quantization=64, aspect_tolerance=0.0, max_resolution=None)
+    assert sorted(a[1024]) == sorted(b[1024])
 
 
 # --------------------------------------------------------------------------- #

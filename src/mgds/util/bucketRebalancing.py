@@ -119,6 +119,24 @@ def quantize_resolution(resolution: tuple[float, float], quantization: int) -> t
     )
 
 
+def clamp_resolution_to_max(
+        resolution: tuple[float, float],
+        max_resolution: int,
+) -> tuple[float, float]:
+    """Scale ``resolution`` down uniformly so neither dim exceeds ``max_resolution``.
+
+    Aspect ratio is preserved (both dims scaled by the same factor). A resolution
+    already within the cap is returned unchanged. Used to keep aspect buckets within
+    a model's positional-embedding range (e.g. Cosmos/Anima crashes once a latent
+    side exceeds its RoPE table), trading the requested pixel budget for a legal one.
+    """
+    longest = max(resolution)
+    if longest <= max_resolution:
+        return resolution
+    scale = max_resolution / longest
+    return (resolution[0] * scale, resolution[1] * scale)
+
+
 def collapse_close_aspects(
         resolutions: list[tuple[int, int]],
         aspect_tolerance: float,
@@ -161,6 +179,7 @@ def build_bucket_resolutions(
         target_resolutions: list[int],
         quantization: int,
         aspect_tolerance: float,
+        max_resolution: int | None = None,
 ) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[float]]]:
     """Expand each pixel budget into its family of (height, width) crop buckets.
 
@@ -168,9 +187,17 @@ def build_bucket_resolutions(
     source of truth for the aspect ladder, shared by ``AspectBucketing`` (which
     needs the concrete resolutions) and the rebalancing planner (which needs the
     rung aspects), so they can never disagree on rung membership.
+
+    ``max_resolution`` (in pixels, ``None`` => uncapped) hard-caps every bucket's
+    longest edge: extreme aspect rungs that would otherwise exceed it are scaled
+    down with their aspect preserved (see :func:`clamp_resolution_to_max`). Pass a
+    value that is a multiple of ``quantization`` so the post-clamp quantize cannot
+    round a capped edge back above the cap. A one-line warning is emitted per build
+    listing the rungs that were capped, since their effective pixel budget shrinks.
     """
     resolutions_by_budget: dict[int, list[tuple[int, int]]] = {}
     aspects_by_budget: dict[int, list[float]] = {}
+    capped_notes: list[tuple[int, tuple[int, int], tuple[int, int]]] = []
 
     for target_resolution in target_resolutions:
         # normalize the ladder to this pixel budget
@@ -180,6 +207,20 @@ def build_bucket_resolutions(
         ) for (h, w) in ASPECT_LADDER]
         # add inverted dimensions (landscape variants)
         new_resolutions = new_resolutions + [(w, h) for (h, w) in new_resolutions]
+        # hard-cap the longest edge before quantizing so no bucket exceeds the
+        # model's positional-embedding range, preserving aspect (see clamp helper)
+        if max_resolution is not None:
+            capped = []
+            for resolution in new_resolutions:
+                clamped = clamp_resolution_to_max(resolution, max_resolution)
+                if clamped is not resolution:
+                    capped_notes.append((
+                        target_resolution,
+                        quantize_resolution(resolution, quantization),
+                        quantize_resolution(clamped, quantization),
+                    ))
+                capped.append(clamped)
+            new_resolutions = capped
         # quantize, dedupe, optionally collapse nearby aspects
         quantized = [quantize_resolution(resolution, quantization) for resolution in new_resolutions]
         quantized = list(set(quantized))
@@ -187,6 +228,20 @@ def build_bucket_resolutions(
 
         resolutions_by_budget[target_resolution] = quantized
         aspects_by_budget[target_resolution] = [h / w for (h, w) in quantized]
+
+    if capped_notes:
+        # Dedupe: the landscape/portrait pair of a rung clamps to the same shapes.
+        seen = {(budget, before, after) for budget, before, after in capped_notes}
+        print(
+            f"[AspectBucketing] WARNING: max_resolution cap {max_resolution}px clamped "
+            f"{len(seen)} aspect bucket(s) -- their pixel budget is reduced to fit the "
+            f"model's resolution limit:"
+        )
+        for budget, before, after in sorted(seen):
+            print(
+                f"  budget {budget}: {before[0]}x{before[1]} -> {after[0]}x{after[1]} "
+                f"({format_aspect(before[0] / before[1])})"
+            )
 
     return resolutions_by_budget, aspects_by_budget
 
