@@ -9,6 +9,7 @@ every ``test_*`` function, mirroring ``tests/test_main.py``'s convention).
 
 from mgds.util.bucketRebalancing import (
     BORROW,
+    CANONICAL_RUNG_ASPECTS,
     BORROW_COPY,
     DONATE,
     DROP,
@@ -18,8 +19,12 @@ from mgds.util.bucketRebalancing import (
     batch_aligned_target,
     build_bucket_resolutions,
     clamp_resolution_to_max,
+    collapse_close_aspects,
+    collapse_close_aspects_map,
     format_aspect,
     format_histogram,
+    group_effective_rungs,
+    nearest_rung,
     plan_bucket_sample_selection,
     plan_rebalance,
     realized_bucket_batches,
@@ -132,7 +137,7 @@ def test_select_tier_first_match_wins_ascending():
 def test_plan_no_rungs_is_identity():
     plan = plan_rebalance([1.0, 1.0, 2.0], [], [], batch_size=4)
     assert plan.keep == [True, True, True]
-    assert plan.override_aspect == [None, None, None]
+    assert plan.override_rung == [None, None, None]
     assert plan.repeat == [1, 1, 1]
     assert plan.populations == {}
 
@@ -141,7 +146,7 @@ def test_plan_no_tiers_counts_but_does_not_change():
     aspects = [1.0, 1.0, 1.0, 2.0]
     plan = plan_rebalance(aspects, [1.0, 2.0], [], batch_size=4)
     assert plan.keep == [True] * 4
-    assert plan.override_aspect == [None] * 4
+    assert plan.override_rung == [None] * 4
     assert plan.repeat == [1] * 4
     assert plan.populations == {0: 3, 1: 1}
 
@@ -155,7 +160,7 @@ def test_plan_drop_flags_subthreshold_rung_only():
     tiers = [BucketTier(max_size=2, strategy=DROP)]
     plan = plan_rebalance(aspects, [1.0, 2.0], tiers, batch_size=2)
     assert plan.keep == [True, True, True, True, False]
-    assert plan.override_aspect == [None] * 5
+    assert plan.override_rung == [None] * 5
     assert plan.repeat == [1] * 5
 
 
@@ -170,15 +175,15 @@ def test_plan_donate_reassigns_to_nearest_surviving_rung():
     tiers = [BucketTier(max_size=6, strategy=DONATE)]
     plan = plan_rebalance(aspects, rungs, tiers, batch_size=2)
 
-    # the three 2.0 items (indices 8,9,10) snap to nearest surviving rung 1.0
+    # the three 2.0 items (indices 8,9,10) snap to nearest surviving rung 1.0 (index 0)
     for i in (8, 9, 10):
-        assert plan.override_aspect[i] == 1.0
+        assert plan.override_rung[i] == 0
     # everyone kept; nothing repeated
     assert all(plan.keep)
     assert plan.repeat == [1] * len(aspects)
     # rung-0 and rung-2 native items untouched
-    assert plan.override_aspect[:8] == [None] * 8
-    assert plan.override_aspect[11:] == [None] * 8
+    assert plan.override_rung[:8] == [None] * 8
+    assert plan.override_rung[11:] == [None] * 8
 
 
 # --------------------------------------------------------------------------- #
@@ -192,11 +197,11 @@ def test_plan_borrow_move_fills_recipient_to_batch_multiple():
     plan = plan_rebalance(aspects, rungs, tiers, batch_size=4)
 
     # rung1 had 3 -> needs 1 more to reach the next batch multiple (4)
-    moved = [i for i, ov in enumerate(plan.override_aspect) if ov == 2.0]
+    moved = [i for i, ov in enumerate(plan.override_rung) if ov == 1]
     assert len(moved) == 1, "exactly one donor item should move to the 2.0 rung"
     assert moved[0] < 10, "moved item must come from the 1.0 (donor) rung"
     # recipient native items keep their rung (no override)
-    assert plan.override_aspect[10:] == [None, None, None]
+    assert plan.override_rung[10:] == [None, None, None]
     assert all(plan.keep)
 
 
@@ -206,7 +211,7 @@ def test_plan_borrow_move_is_deterministic():
     tiers = [BucketTier(max_size=6, strategy=BORROW)]
     a = plan_rebalance(aspects, rungs, tiers, batch_size=4)
     b = plan_rebalance(aspects, rungs, tiers, batch_size=4)
-    assert a.override_aspect == b.override_aspect
+    assert a.override_rung == b.override_rung
     assert a.keep == b.keep
 
 
@@ -217,7 +222,7 @@ def test_plan_borrow_does_not_deplete_donor_below_batch():
     tiers = [BucketTier(max_size=4, strategy=BORROW)]  # 4 not < 4 -> rung0 KEEP
     plan = plan_rebalance(aspects, rungs, tiers, batch_size=4)
     # rung0 stays at 4 (its floor); no item moved to 2.0
-    assert all(ov != 2.0 for ov in plan.override_aspect)
+    assert all(ov != 1 for ov in plan.override_rung)
     assert any("no donor surplus" in line for line in plan.actions)
 
 
@@ -229,15 +234,15 @@ def test_plan_borrow_copy_fills_via_duplicates_without_touching_donor():
     plan = plan_rebalance(aspects, rungs, tiers, batch_size=4)
 
     # copy never moves anyone: no overrides, no drops, no repeats
-    assert plan.override_aspect == [None] * 13
+    assert plan.override_rung == [None] * 13
     assert all(plan.keep)
     assert plan.repeat == [1] * 13
 
     # one duplicate is minted to lift the borrow rung 3 -> 4 (next batch multiple)
     assert len(plan.copies) == 1
-    donor, aspect = plan.copies[0]
+    donor, rung = plan.copies[0]
     assert donor < 10, "copy donor must be a native 1.0 (keep) item"
-    assert aspect == 2.0, "duplicate is snapped to the borrow rung's aspect"
+    assert rung == 1, "duplicate is minted into the borrow rung (index 1 == 2.0)"
     assert any("copies from neighbors" in line for line in plan.actions)
 
 
@@ -251,10 +256,10 @@ def test_plan_borrow_copy_does_not_deplete_small_donor():
 
     # borrow rung needs 2 more to reach a batch of 4; both come as copies
     assert len(plan.copies) == 2
-    assert all(donor < 4 and aspect == 2.0 for donor, aspect in plan.copies)
+    assert all(donor < 4 and rung == 1 for donor, rung in plan.copies)
     # donor untouched: still all kept, no overrides
     assert all(plan.keep)
-    assert plan.override_aspect == [None] * 6
+    assert plan.override_rung == [None] * 6
 
 
 def test_plan_borrow_copy_uses_distinct_donors_within_a_rung():
@@ -324,18 +329,18 @@ def test_plan_multi_tier_drop_donate_borrow_together():
     assert plan.keep[0] is False
     assert all(plan.keep[1:])
 
-    # donate: the four 1.5 items snap to 1.0 (closer of the two surviving rungs)
+    # donate: the four 1.5 items snap to rung 1 (1.0, closer of the two survivors)
     donate_idxs = list(range(21, 25))
     for i in donate_idxs:
-        assert plan.override_aspect[i] == 1.0
+        assert plan.override_rung[i] == 1
 
-    # borrow: exactly one rung1-native item moves to 2.0 to lift 7 -> 8
-    borrowed = [i for i, ov in enumerate(plan.override_aspect) if ov == 2.0]
+    # borrow: exactly one rung1-native item moves to rung 3 (2.0) to lift 7 -> 8
+    borrowed = [i for i, ov in enumerate(plan.override_rung) if ov == 3]
     assert len(borrowed) == 1
     assert 1 <= borrowed[0] <= 20, "borrowed item must be a native 1.0 (donor) item"
 
     # donated items are not also borrowed (override already set)
-    assert all(plan.override_aspect[i] == 1.0 for i in donate_idxs)
+    assert all(plan.override_rung[i] == 1 for i in donate_idxs)
 
 
 # --------------------------------------------------------------------------- #
@@ -381,10 +386,10 @@ def test_clamp_resolution_scales_down_preserving_aspect():
 def test_build_bucket_resolutions_caps_long_edge():
     # Without a cap the 1536 budget produces buckets whose long edge exceeds 2048;
     # with the cap none may (this is exactly what overran the Cosmos RoPE table).
-    uncapped, _ = build_bucket_resolutions([1536], quantization=64, aspect_tolerance=0.0)
+    uncapped, _, _ = build_bucket_resolutions([1536], quantization=64, aspect_tolerance=0.0)
     assert any(max(r) > 2048 for r in uncapped[1536])
 
-    capped, _ = build_bucket_resolutions([1536], quantization=64, aspect_tolerance=0.0, max_resolution=2048)
+    capped, _, _ = build_bucket_resolutions([1536], quantization=64, aspect_tolerance=0.0, max_resolution=2048)
     assert all(max(r) <= 2048 for r in capped[1536])
     # cap is a multiple of quantization, so capped edges land exactly on it
     assert max(max(r) for r in capped[1536]) == 2048
@@ -394,8 +399,8 @@ def test_build_bucket_resolutions_caps_long_edge():
 
 def test_build_bucket_resolutions_uncapped_unchanged():
     # Default (no cap) must reproduce prior behavior bit-for-bit.
-    a, _ = build_bucket_resolutions([1024], quantization=64, aspect_tolerance=0.0)
-    b, _ = build_bucket_resolutions([1024], quantization=64, aspect_tolerance=0.0, max_resolution=None)
+    a, _, _ = build_bucket_resolutions([1024], quantization=64, aspect_tolerance=0.0)
+    b, _, _ = build_bucket_resolutions([1024], quantization=64, aspect_tolerance=0.0, max_resolution=None)
     assert sorted(a[1024]) == sorted(b[1024])
 
 
@@ -485,6 +490,168 @@ def test_realized_bucket_batches_sums_steps_per_epoch():
     batches = realized_bucket_batches(sel, BATCH)
     assert batches == {"sq": 10, "tall": 6}
     assert sum(batches.values()) == 16  # steps_per_epoch (micro-batches)
+
+
+# --------------------------------------------------------------------------- #
+# budget-invariance of the plan (the regression this vocabulary exists for)
+# --------------------------------------------------------------------------- #
+
+# The config from the run that exposed the bug: two budgets whose quantized ladders
+# disagree badly at quantization 64.
+_REGRESSION_BUDGETS = [512, 960]
+_REGRESSION_QUANT = 64
+_REGRESSION_TOL = 0.1
+
+
+def _rung_of(plan, index, aspect):
+    """Where item ``index`` actually trains: its override rung, else its native one."""
+    override = plan.override_rung[index]
+    return override if override is not None else nearest_rung(aspect)
+
+
+def test_rung_resolutions_cover_every_canonical_rung():
+    _, _, rung_resolutions = build_bucket_resolutions(
+        _REGRESSION_BUDGETS, _REGRESSION_QUANT, _REGRESSION_TOL
+    )
+    for budget in _REGRESSION_BUDGETS:
+        assert len(rung_resolutions[budget]) == len(CANONICAL_RUNG_ASPECTS), \
+            "every rung must render to exactly one crop at every budget"
+
+
+def test_every_bucket_is_a_union_of_whole_rungs():
+    """THE invariant. A bucket may pool several rungs (quantization and tolerance
+    merge neighbours, differently at each budget) but a rung must never span two
+    buckets -- otherwise a rung's planned population splits and the planner's
+    "this rung now holds a full batch" guarantee evaporates. That is exactly what
+    happened when snapping re-derived the bucket from an aspect float: 9 of 11 rungs
+    split at the smaller budget."""
+    _, _, rung_resolutions = build_bucket_resolutions(
+        _REGRESSION_BUDGETS, _REGRESSION_QUANT, _REGRESSION_TOL
+    )
+    # a dense sweep of aspects, so every rung basin is populated
+    aspects = [0.2 + i * 0.005 for i in range(int((5.0 - 0.2) / 0.005))]
+    for budget in _REGRESSION_BUDGETS:
+        buckets_per_rung = {}
+        for aspect in aspects:
+            rung = nearest_rung(aspect)
+            buckets_per_rung.setdefault(rung, set()).add(rung_resolutions[budget][rung])
+        split = {rung: buckets for rung, buckets in buckets_per_rung.items() if len(buckets) > 1}
+        assert not split, f"budget {budget}: rungs split across buckets: {split}"
+
+
+def test_planned_populations_survive_into_every_budget():
+    """The end-to-end form: a rung the planner lifts to a full batch must hold a full
+    batch at *every* budget. Previously the borrow was announced and then partly
+    undone by the snap, leaving the bucket under batch_size and dropped whole."""
+    _, _, rung_resolutions = build_bucket_resolutions(
+        _REGRESSION_BUDGETS, _REGRESSION_QUANT, _REGRESSION_TOL
+    )
+    batch_size = 8
+    # a sparse rung that must borrow, plus a fat donor rung
+    aspects = [1.0] * 6 + [0.66] * 13 + [1.3] * 5 + [1.5] * 8
+    tiers = [BucketTier(max_size=2, strategy=DONATE), BucketTier(max_size=8, strategy=BORROW)]
+    plan = plan_rebalance(aspects, CANONICAL_RUNG_ASPECTS, tiers, batch_size)
+
+    planned: dict[int, int] = {}
+    for i, aspect in enumerate(aspects):
+        if not plan.keep[i]:
+            continue
+        planned[_rung_of(plan, i, aspect)] = planned.get(_rung_of(plan, i, aspect), 0) + plan.repeat[i]
+
+    # the borrow actually happened, so there is something to preserve
+    assert any(count >= batch_size for count in planned.values())
+
+    for budget in _REGRESSION_BUDGETS:
+        realized: dict[tuple[int, int], int] = {}
+        for i, aspect in enumerate(aspects):
+            if not plan.keep[i]:
+                continue
+            bucket = rung_resolutions[budget][_rung_of(plan, i, aspect)]
+            realized[bucket] = realized.get(bucket, 0) + plan.repeat[i]
+
+        for bucket, count in realized.items():
+            contributors = sum(
+                population
+                for rung, population in planned.items()
+                if rung_resolutions[budget][rung] == bucket
+            )
+            assert count == contributors, (
+                f"budget {budget}: bucket {bucket} realized {count} but its rungs "
+                f"planned {contributors} -- a rung leaked into another bucket"
+            )
+        # and no planned-full rung fell back under a full batch
+        for rung, population in planned.items():
+            if population >= batch_size:
+                bucket = rung_resolutions[budget][rung]
+                assert realized[bucket] >= batch_size, (
+                    f"budget {budget}: rung {rung} was planned to {population} but its "
+                    f"bucket {bucket} realized {realized[bucket]} -- under batch_size, "
+                    f"so plan_bucket_sample_selection would drop it whole"
+                )
+
+
+def test_effective_rungs_pool_only_what_no_budget_can_separate():
+    """Coarsening must be conservative: two rungs may be planned as one unit only if
+    EVERY budget renders them to the same crop. Merged at one budget and split at
+    another means they really are two buckets at the second, each needing a full
+    batch of its own."""
+    _, _, rung_resolutions = build_bucket_resolutions(
+        _REGRESSION_BUDGETS, _REGRESSION_QUANT, _REGRESSION_TOL
+    )
+    effective = group_effective_rungs(rung_resolutions)
+
+    for rung_a in range(len(CANONICAL_RUNG_ASPECTS)):
+        for rung_b in range(len(CANONICAL_RUNG_ASPECTS)):
+            pooled = effective.of_canonical[rung_a] == effective.of_canonical[rung_b]
+            same_everywhere = all(
+                rung_resolutions[budget][rung_a] == rung_resolutions[budget][rung_b]
+                for budget in _REGRESSION_BUDGETS
+            )
+            assert pooled == same_everywhere, (
+                f"rungs {rung_a}/{rung_b}: pooled={pooled} but "
+                f"identical-at-every-budget={same_everywhere}"
+            )
+
+
+def test_effective_rung_representative_renders_like_its_whole_group():
+    """The wire carries one canonical rung per effective group, so that member must
+    stand in for every other -- at every budget."""
+    _, _, rung_resolutions = build_bucket_resolutions(
+        _REGRESSION_BUDGETS, _REGRESSION_QUANT, _REGRESSION_TOL
+    )
+    effective = group_effective_rungs(rung_resolutions)
+    assert len(effective.canonical) == len(effective.aspects)
+
+    for rung, group in enumerate(effective.of_canonical):
+        representative = effective.canonical[group]
+        for budget in _REGRESSION_BUDGETS:
+            assert rung_resolutions[budget][rung] == rung_resolutions[budget][representative], (
+                f"budget {budget}: rung {rung} does not render like its representative "
+                f"{representative}, so the emitted override would move the image"
+            )
+
+
+def test_effective_rungs_are_no_finer_than_the_buckets():
+    """The point of the coarsening: planning units must not outnumber the buckets they
+    have to fill, or a bucket's population gets split across units and each looks
+    sparser than it is (which is what triggers borrows that were never needed)."""
+    resolutions, _, rung_resolutions = build_bucket_resolutions(
+        _REGRESSION_BUDGETS, _REGRESSION_QUANT, _REGRESSION_TOL
+    )
+    effective = group_effective_rungs(rung_resolutions)
+    for budget in _REGRESSION_BUDGETS:
+        assert len(effective.aspects) >= len(resolutions[budget]), \
+            "a budget cannot have more buckets than there are planning units"
+    assert len(effective.aspects) <= len(CANONICAL_RUNG_ASPECTS)
+
+
+def test_collapse_list_and_map_agree():
+    resolutions = [(512, 512), (448, 576), (448, 640), (384, 704), (576, 448)]
+    for tolerance in (0.0, 0.05, 0.1, 0.3):
+        collapsed_map = collapse_close_aspects_map(resolutions, tolerance)
+        survivors = collapse_close_aspects(resolutions, tolerance)
+        assert set(collapsed_map.values()) <= set(survivors)
+        assert set(collapsed_map) == set(resolutions), "every input must be mapped"
 
 
 # --------------------------------------------------------------------------- #

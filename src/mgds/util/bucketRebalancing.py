@@ -4,14 +4,32 @@ This module decides what to do with sparse aspect buckets *before* images are
 cropped, so that buckets too small to form a training batch are not silently
 dropped by the batch sorter's per-bucket drop-last.
 
-It operates on aspect **rungs** -- the budget-invariant rungs of the aspect
-ladder -- rather than per-budget pixel resolutions. An image's nearest rung is
-the same regardless of which pixel budget it is rendered at, so a single plan
-applies across all budgets.
+It operates on aspect **rungs** -- indices into ``CANONICAL_RUNG_ASPECTS``, the
+*unquantized* aspect ladder -- rather than per-budget pixel resolutions. A rung is
+the unit of planning; each budget renders every rung to its own quantized crop.
+
+That indirection is load-bearing, and it was learned the hard way. This module used
+to plan against ``reference_rung_aspects`` -- the *largest* budget's quantized
+ladder -- on the stated assumption that "rung membership is the same at every
+budget". It is not. Quantizing to a fixed pixel step is a far larger *relative*
+distortion at a small budget than at a large one, and ``collapse_close_aspects``
+merges different neighbours at different budgets, so the two ladders draw their
+basin boundaries in different places. With budgets ``[512, 960]`` at quantization
+64, **9 of 11 rungs split across more than one bucket** at the smaller budget: a
+rung the planner had just lifted to a full batch realized 6 of 8, fell back under
+``batch_size``, and was dropped whole by ``plan_bucket_sample_selection`` -- 9 of 33
+images trained on nothing while the log announced a healthy plan.
+
+Routing by rung *index* rather than by aspect *float* is what makes the plan sound.
+Every bucket at every budget is a union of whole rungs, so collapsing can only add
+to a rung's population, never split it; the planner's guarantee ("this rung now
+holds at least ``batch_size`` items") therefore survives into every budget.
+Emitting an override as a float aspect and re-decoding it against a different
+ladder was the round-trip that lost the information.
 
 No torch/numpy import on purpose: the planning logic is plain Python so it can be
-unit-tested in isolation. ``AspectBucketing`` consumes the plan and translates
-rung overrides into concrete crop resolutions in the chosen budget.
+unit-tested in isolation. ``AspectBucketing`` consumes the plan and looks each rung
+up in the chosen budget's rung table.
 """
 
 from __future__ import annotations
@@ -50,6 +68,35 @@ ASPECT_LADDER: list[tuple[float, float]] = [
 ]
 
 
+def _canonical_rung_aspects() -> list[float]:
+    """Both orientations of :data:`ASPECT_LADDER` as height/width, deduped and sorted.
+
+    Sorted so a rung's neighbours in index order are its neighbours in aspect order;
+    deduped because the square rung is its own inverse and would otherwise appear
+    twice, giving one aspect two rung indices (``assign_nearest_rung`` would only
+    ever return the first, leaving a rung nothing could land on natively).
+    """
+    both = {h / w for (h, w) in ASPECT_LADDER} | {w / h for (h, w) in ASPECT_LADDER}
+    return sorted(both)
+
+
+# THE rung vocabulary: unquantized, budget-free, so a rung index means the same thing
+# everywhere. Plans are expressed in these indices; each budget renders them to
+# concrete crops via ``build_bucket_resolutions``'s third return value.
+CANONICAL_RUNG_ASPECTS: list[float] = _canonical_rung_aspects()
+
+
+def rung_resolution(aspect: float, budget: int) -> tuple[float, float]:
+    """The unquantized ``(height, width)`` that renders ``aspect`` at ``budget``.
+
+    Solves ``h / w == aspect`` and ``h * w == budget ** 2`` -- i.e. the pixel count is
+    the budget squared regardless of how extreme the aspect is, which is what makes
+    the ladder a family of equal-cost crops.
+    """
+    root = math.sqrt(aspect)
+    return (budget * root, budget / root)
+
+
 @dataclass(frozen=True)
 class BucketTier:
     """A single rule: rungs whose population is ``< max_size`` use ``strategy``.
@@ -74,22 +121,29 @@ class BucketTier:
 class RebalancePlan:
     """Per-item decisions derived from the initial population snapshot.
 
-    ``keep[i]``            -- ``False`` => drop item ``i`` before batching.
-    ``override_aspect[i]`` -- snap item ``i`` to this aspect instead of its native
-                              one (``None`` => unchanged). Used by donate / borrow-move.
-    ``repeat[i]``          -- emit item ``i`` this many times (``>= 1``). Used by repeat.
-    ``copies``             -- ``(item, aspect)`` pairs: emit an *extra* re-cropped
-                              duplicate of ``item`` snapped to ``aspect``, leaving the
-                              original untouched. Used by borrow-copy.
+    ``keep[i]``          -- ``False`` => drop item ``i`` before batching.
+    ``override_rung[i]`` -- put item ``i`` in this rung instead of its native one
+                            (``None`` => unchanged). Used by donate / borrow-move.
+    ``repeat[i]``        -- emit item ``i`` this many times (``>= 1``). Used by repeat.
+    ``copies``           -- ``(item, rung)`` pairs: emit an *extra* re-cropped
+                            duplicate of ``item`` in ``rung``, leaving the original
+                            untouched. Used by borrow-copy.
+
+    Overrides are rung **indices into** ``rung_aspects``, not aspect values. The
+    index is the whole point: a consumer looks the rung up in its own budget's rung
+    table, so a plan made at one budget stays exact at every other. Emitting the
+    aspect instead forced consumers to re-derive the rung by nearest-match against a
+    differently-quantized ladder, which is how a planned population stopped matching
+    the realized one (see the module docstring).
     """
 
     keep: list[bool]
-    override_aspect: list[float | None]
+    override_rung: list[int | None]
     repeat: list[int]
     populations: dict[int, int]  # rung index -> initial population
     rung_aspects: list[float]
     actions: list[str] = field(default_factory=list)
-    copies: list[tuple[int, float]] = field(default_factory=list)
+    copies: list[tuple[int, int]] = field(default_factory=list)
 
 
 def batch_aligned_target(population: int, batch_size: int) -> int:
@@ -137,18 +191,24 @@ def clamp_resolution_to_max(
     return (resolution[0] * scale, resolution[1] * scale)
 
 
-def collapse_close_aspects(
+def collapse_close_aspects_map(
         resolutions: list[tuple[int, int]],
         aspect_tolerance: float,
-) -> list[tuple[int, int]]:
-    """Merge resolutions whose aspect ratios differ by <= ``aspect_tolerance``.
+) -> dict[tuple[int, int], tuple[int, int]]:
+    """``{resolution: the representative it collapses onto}`` for every input.
 
-    Each cluster of nearby aspects collapses onto the member closest to the
-    cluster's mean aspect, so more images share an exact crop bucket. A
-    non-positive tolerance (or a single resolution) is a no-op.
+    Resolutions whose aspect ratios differ by <= ``aspect_tolerance`` cluster
+    together and collapse onto the member closest to the cluster's mean aspect, so
+    more images share an exact crop bucket. A non-positive tolerance (or a single
+    resolution) maps everything to itself.
+
+    The *map* is the primitive rather than the surviving list, because a caller that
+    routes by rung needs to know where a given rung's own resolution ended up -- not
+    merely which resolutions survived. :func:`collapse_close_aspects` is the list
+    view of the same computation, so the two can never disagree.
     """
     if aspect_tolerance <= 0 or len(resolutions) <= 1:
-        return resolutions
+        return {resolution: resolution for resolution in resolutions}
 
     sorted_resolutions = sorted(resolutions, key=lambda resolution: resolution[0] / resolution[1])
     grouped_resolutions: list[list[tuple[int, int]]] = []
@@ -166,13 +226,31 @@ def collapse_close_aspects(
         else:
             grouped_resolutions.append([resolution])
 
-    collapsed_resolutions = []
+    collapsed: dict[tuple[int, int], tuple[int, int]] = {}
     for group in grouped_resolutions:
         mean_aspect = sum(h / w for h, w in group) / len(group)
         representative = min(group, key=lambda resolution: abs((resolution[0] / resolution[1]) - mean_aspect))
-        collapsed_resolutions.append(representative)
+        for resolution in group:
+            collapsed[resolution] = representative
 
-    return collapsed_resolutions
+    return collapsed
+
+
+def collapse_close_aspects(
+        resolutions: list[tuple[int, int]],
+        aspect_tolerance: float,
+) -> list[tuple[int, int]]:
+    """The surviving representatives of :func:`collapse_close_aspects_map`, in
+    ascending aspect order. A non-positive tolerance (or a single resolution) is a
+    no-op that returns the input unchanged."""
+    if aspect_tolerance <= 0 or len(resolutions) <= 1:
+        return resolutions
+    collapsed = collapse_close_aspects_map(resolutions, aspect_tolerance)
+    survivors = dict.fromkeys(
+        collapsed[resolution]
+        for resolution in sorted(collapsed, key=lambda r: r[0] / r[1])
+    )
+    return list(survivors)
 
 
 def build_bucket_resolutions(
@@ -180,13 +258,21 @@ def build_bucket_resolutions(
         quantization: int,
         aspect_tolerance: float,
         max_resolution: int | None = None,
-) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[float]]]:
+) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[float]], dict[int, list[tuple[int, int]]]]:
     """Expand each pixel budget into its family of (height, width) crop buckets.
 
-    Returns ``(resolutions_by_budget, aspects_by_budget)``. This is the single
-    source of truth for the aspect ladder, shared by ``AspectBucketing`` (which
-    needs the concrete resolutions) and the rebalancing planner (which needs the
-    rung aspects), so they can never disagree on rung membership.
+    Returns ``(resolutions_by_budget, aspects_by_budget, rung_resolutions_by_budget)``.
+    The first two are the *distinct* surviving buckets at each budget (what the
+    dataloader advertises as its possible resolutions). The third is the one that
+    makes rebalancing sound: a list parallel to :data:`CANONICAL_RUNG_ASPECTS`
+    giving, for every rung, the concrete crop that rung renders to at that budget.
+
+    Several rungs may share an entry -- quantization and ``aspect_tolerance`` merge
+    neighbours, and they merge *different* neighbours at different budgets. That is
+    exactly why callers must route by rung index and never by aspect value: merging
+    can only pool whole rungs into one bucket, so a rung's planned population is
+    preserved at every budget, whereas re-deriving a bucket from an aspect float
+    against a differently-quantized ladder splits rungs and silently breaks the plan.
 
     ``max_resolution`` (in pixels, ``None`` => uncapped) hard-caps every bucket's
     longest edge: extreme aspect rungs that would otherwise exceed it are scaled
@@ -197,16 +283,12 @@ def build_bucket_resolutions(
     """
     resolutions_by_budget: dict[int, list[tuple[int, int]]] = {}
     aspects_by_budget: dict[int, list[float]] = {}
+    rung_resolutions_by_budget: dict[int, list[tuple[int, int]]] = {}
     capped_notes: list[tuple[int, tuple[int, int], tuple[int, int]]] = []
 
     for target_resolution in target_resolutions:
-        # normalize the ladder to this pixel budget
-        new_resolutions = [(
-            h / math.sqrt(h * w) * target_resolution,
-            w / math.sqrt(h * w) * target_resolution,
-        ) for (h, w) in ASPECT_LADDER]
-        # add inverted dimensions (landscape variants)
-        new_resolutions = new_resolutions + [(w, h) for (h, w) in new_resolutions]
+        # normalize the ladder to this pixel budget, one entry per canonical rung
+        new_resolutions = [rung_resolution(aspect, target_resolution) for aspect in CANONICAL_RUNG_ASPECTS]
         # hard-cap the longest edge before quantizing so no bucket exceeds the
         # model's positional-embedding range, preserving aspect (see clamp helper)
         if max_resolution is not None:
@@ -221,13 +303,18 @@ def build_bucket_resolutions(
                     ))
                 capped.append(clamped)
             new_resolutions = capped
-        # quantize, dedupe, optionally collapse nearby aspects
-        quantized = [quantize_resolution(resolution, quantization) for resolution in new_resolutions]
-        quantized = list(set(quantized))
-        quantized = collapse_close_aspects(quantized, aspect_tolerance)
+        # quantize per rung, then collapse nearby aspects -- keeping the per-rung
+        # alignment, so each rung knows which representative it landed on
+        per_rung = [quantize_resolution(resolution, quantization) for resolution in new_resolutions]
+        collapsed = collapse_close_aspects_map(list(dict.fromkeys(per_rung)), aspect_tolerance)
+        rung_resolutions = [collapsed[resolution] for resolution in per_rung]
+
+        # the distinct survivors, in ascending aspect order
+        quantized = sorted(dict.fromkeys(rung_resolutions), key=lambda r: r[0] / r[1])
 
         resolutions_by_budget[target_resolution] = quantized
         aspects_by_budget[target_resolution] = [h / w for (h, w) in quantized]
+        rung_resolutions_by_budget[target_resolution] = rung_resolutions
 
     if capped_notes:
         # Dedupe: the landscape/portrait pair of a rung clamps to the same shapes.
@@ -243,34 +330,82 @@ def build_bucket_resolutions(
                 f"({format_aspect(before[0] / before[1])})"
             )
 
-    return resolutions_by_budget, aspects_by_budget
+    return resolutions_by_budget, aspects_by_budget, rung_resolutions_by_budget
+
+
+@dataclass(frozen=True)
+class EffectiveRungs:
+    """Canonical rungs grouped into the finest units the *buckets* can tell apart.
+
+    A batch must be one resolution, so the thing a plan must fill is a bucket. Two
+    canonical rungs that render to the same crop at **every** budget can never end up
+    in different batches, so planning them separately is pure pessimism: it splits one
+    bucket's population across two units and makes each look sparser than it is.
+
+    Grouping across *every* budget (not the current one) is what keeps this safe.
+    Rungs that merge at one budget but not another must stay apart, because at the
+    budget that separates them they really are two buckets that each need a full batch.
+
+    ``aspects``      -- one representative aspect per effective rung, ascending. What
+                        the planner classifies against and labels its histogram with.
+    ``canonical``    -- effective index -> a canonical rung index in that group. Any
+                        member renders identically at every budget, so the choice is
+                        arbitrary; this is the one written to the wire, keeping the
+                        emitted override budget-free and unambiguous.
+    ``of_canonical`` -- canonical rung index -> its effective index.
+    """
+
+    aspects: list[float]
+    canonical: list[int]
+    of_canonical: list[int]
+
+    def classify(self, aspect: float) -> int:
+        """The effective rung an image of ``aspect`` belongs to. Always routed through
+        the canonical ladder rather than matched against ``aspects`` directly, so an
+        item and its rung can never be decided by two different comparisons."""
+        return self.of_canonical[nearest_rung(aspect)]
+
+
+def group_effective_rungs(rung_resolutions_by_budget: dict[int, list[tuple[int, int]]]) -> EffectiveRungs:
+    """Build the :class:`EffectiveRungs` for a set of budgets' rung tables."""
+    budgets = sorted(rung_resolutions_by_budget)
+    groups: dict[tuple[tuple[int, int], ...], list[int]] = {}
+    for rung in range(len(CANONICAL_RUNG_ASPECTS)):
+        key = tuple(rung_resolutions_by_budget[budget][rung] for budget in budgets)
+        groups.setdefault(key, []).append(rung)
+
+    ordered = sorted(groups.values(), key=lambda rungs: CANONICAL_RUNG_ASPECTS[rungs[0]])
+    aspects = [sum(CANONICAL_RUNG_ASPECTS[r] for r in rungs) / len(rungs) for rungs in ordered]
+    canonical = [rungs[0] for rungs in ordered]
+    of_canonical = [0] * len(CANONICAL_RUNG_ASPECTS)
+    for effective, rungs in enumerate(ordered):
+        for rung in rungs:
+            of_canonical[rung] = effective
+    return EffectiveRungs(aspects=aspects, canonical=canonical, of_canonical=of_canonical)
+
+
+def nearest_rung(aspect: float) -> int:
+    """The canonical rung an aspect belongs to -- the classification every consumer
+    must share. Budget-free by construction, so a planner and a cropper working at
+    different budgets cannot disagree about which rung an image is in."""
+    return assign_nearest_rung(aspect, CANONICAL_RUNG_ASPECTS)
 
 
 def nearest_rung_resolution(
         aspect: float,
         budget: int,
-        resolutions_by_budget: dict[int, list[tuple[int, int]]],
-        aspects_by_budget: dict[int, list[float]],
+        rung_resolutions_by_budget: dict[int, list[tuple[int, int]]],
 ) -> tuple[int, int]:
-    """The crop ``(height, width)`` for ``aspect`` at ``budget`` -- the nearest rung.
+    """The crop ``(height, width)`` an image of ``aspect`` gets at ``budget``.
 
-    The single source of truth for snapping an aspect to a concrete crop bucket,
-    shared by ``AspectBucketing.__get_bucket`` (training) and external predictors
-    (the rehearsal anatomy), so they can never disagree. Tie-breaks on the lowest
-    rung index, matching ``numpy.argmin``. ``aspects_by_budget[budget]`` may be a
-    plain list or a numpy array.
+    The single source of truth for snapping, shared by ``AspectBucketing.__get_bucket``
+    (training) and external predictors (the rehearsal anatomy) so they can never
+    disagree. Classification happens once against the canonical ladder; the budget
+    only decides how that rung is *rendered*. Snapping against the budget's own
+    quantized aspects instead -- which this used to do -- is what let a rung's members
+    scatter across several buckets and broke every population the planner promised.
     """
-    index = assign_nearest_rung(aspect, aspects_by_budget[budget])
-    return resolutions_by_budget[budget][index]
-
-
-def reference_rung_aspects(aspects_by_budget: dict[int, list[float]]) -> list[float]:
-    """The canonical rung aspects: those of the largest budget (least quantization
-    distortion). Rung membership is budget-invariant, so the choice is immaterial
-    beyond numerical precision. Returns ``[]`` when there are no budgets."""
-    if not aspects_by_budget:
-        return []
-    return list(aspects_by_budget[max(aspects_by_budget)])
+    return rung_resolutions_by_budget[budget][nearest_rung(aspect)]
 
 
 def select_tier(population: int, tiers_ascending: list[BucketTier]) -> BucketTier | None:
@@ -310,15 +445,21 @@ def plan_rebalance(
     """Compute a :class:`RebalancePlan` from item aspect ratios and tier rules.
 
     ``item_aspects`` is one aspect (height / width) per item, in item index order.
-    ``rung_aspects`` is the canonical aspect ladder (the surviving bucket aspects
-    of a reference budget). With no tiers (or no rungs) the plan is a no-op that
-    only reports populations, preserving today's behavior exactly.
+    ``rung_aspects`` is the ladder items are classified against; the plan's rung
+    indices point into it. Pipeline callers pass :data:`CANONICAL_RUNG_ASPECTS` so
+    the indices mean the same thing at every budget — passing a *budget's* quantized
+    ladder instead is the bug the module docstring describes. (Callers outside the
+    pipeline may pass their own ladder when they already hold post-snap aspects and
+    only want the tier arithmetic; the indices are then theirs to interpret.)
+
+    With no tiers (or no rungs) the plan is a no-op that only reports populations,
+    preserving today's behavior exactly.
     """
     n = len(item_aspects)
     keep = [True] * n
-    override: list[float | None] = [None] * n
+    override: list[int | None] = [None] * n
     repeat = [1] * n
-    copies: list[tuple[int, float]] = []
+    copies: list[tuple[int, int]] = []
     actions: list[str] = []
 
     if not rung_aspects:
@@ -370,7 +511,7 @@ def plan_rebalance(
             actions.append(f"donate {label(rung):>9}: no surviving neighbor; kept in place")
             continue
         for i in items_by_rung[rung]:
-            override[i] = rung_aspects[target]
+            override[i] = target
         eff[target] += eff[rung]
         eff[rung] = 0
         actions.append(f"donate {label(rung):>9}: {populations[rung]} -> {label(target)}")
@@ -413,10 +554,10 @@ def plan_rebalance(
             chosen = donor_items[donor][:take]
             if is_copy:
                 for i in chosen:
-                    copies.append((i, rung_aspects[rung]))
+                    copies.append((i, rung))
             else:
                 for i in chosen:
-                    override[i] = rung_aspects[rung]
+                    override[i] = rung
                 del donor_items[donor][:take]
                 eff[donor] -= take
             eff[rung] += take

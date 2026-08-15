@@ -1,18 +1,19 @@
 import itertools
 from typing import Any, cast
 
-import numpy as np
 from tqdm import tqdm
 
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.RandomAccessPipelineModule import RandomAccessPipelineModule
 from mgds.util.bucketRebalancing import (
     ASPECT_LADDER,
+    CANONICAL_RUNG_ASPECTS,
     BucketTier,
     RebalancePlan,
     build_bucket_resolutions,
     format_histogram,
-    nearest_rung_resolution,
+    group_effective_rungs,
+    nearest_rung,
     plan_rebalance,
     quantize_resolution,
 )
@@ -43,7 +44,7 @@ class AspectBucketing(
             min_bucket_tiers: list[BucketTier] | None = None,
             keep_out_name: str | None = None,
             repeat_out_name: str | None = None,
-            override_aspect_in_name: str | None = None,
+            override_rung_in_name: str | None = None,
             resolution_mode: str = "split",
             max_resolution: int | None = None,
     ):
@@ -75,11 +76,12 @@ class AspectBucketing(
         self.keep_out_name = keep_out_name
         self.repeat_out_name = repeat_out_name
         # Consumer mode: when set, an upstream planner (AspectBucketRebalance) has
-        # already decided every row's fate and supplies the per-row override aspect
-        # through this field. This module then does no planning of its own -- it
-        # just snaps to the supplied aspect (used for borrow-copy, whose duplicate
-        # rows can only be minted upstream). None => self-plan from min_bucket_tiers.
-        self.override_aspect_in_name = override_aspect_in_name
+        # already decided every row's fate and supplies the per-row override *rung*
+        # through this field. This module then does no planning of its own -- it just
+        # renders the supplied rung at the row's budget (used for borrow-copy, whose
+        # duplicate rows can only be minted upstream). None => self-plan from
+        # min_bucket_tiers.
+        self.override_rung_in_name = override_rung_in_name
 
         # Multi-resolution budget selection. "split" (default, upstream behavior):
         # each image picks ONE budget at random, seeded per (variation, index) -- so a
@@ -87,18 +89,23 @@ class AspectBucketing(
         # datasets into sub-batch buckets. "rotate": the whole epoch trains at one
         # budget (seeded per variation, not per index), rotating as the variation
         # advances -> no within-epoch fragmentation, constant steps/epoch, multi-scale
-        # coverage over the run. Aspect-rung membership is budget-invariant either way.
+        # coverage over the run. Rung membership is budget-free either way -- it is the
+        # *rendering* of a rung that differs per budget, which is why rows carry rung
+        # indices and never aspect values.
         self.resolution_mode = resolution_mode
 
         self.bucket_resolutions = {}
         self.bucket_aspects = {}
+        # budget -> one concrete crop per CANONICAL_RUNG_ASPECTS index. THE snap table:
+        # classification is budget-free, only the rendering is per-budget.
+        self.rung_resolutions: dict[int, list[tuple[int, int]]] = {}
         self.flattened_possible_resolutions = []
 
         # Per-item rebalance decisions, computed once in start() (None => not yet
         # planned / no buckets => upstream behavior). Indexed by item index.
-        self.rung_aspects: list[float] = []
+        self.rung_aspects: list[float] = list(CANONICAL_RUNG_ASPECTS)
         self._keep: list[bool] | None = None
-        self._override_aspect: list[float | None] | None = None
+        self._override_rung: list[int | None] | None = None
         self._repeat: list[int] | None = None
 
     def length(self) -> int:
@@ -112,8 +119,8 @@ class AspectBucketing(
             self.target_resolutions_override_in_name,
             self.target_frames_in_name,
         ]
-        if self.override_aspect_in_name is not None:
-            inputs.append(self.override_aspect_in_name)
+        if self.override_rung_in_name is not None:
+            inputs.append(self.override_rung_in_name)
         return inputs
 
     def get_outputs(self) -> list[str]:
@@ -130,18 +137,18 @@ class AspectBucketing(
     def __create_automatic_buckets(
             self,
             target_resolutions: list[int],
-    ) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[float]]]:
+    ) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[float]], dict[int, list[tuple[int, int]]]]:
         # Delegate to the shared ladder builder so the rebalancing planner and this
         # module agree, bit-for-bit, on which rung an image lands in.
         return build_bucket_resolutions(
             target_resolutions, self.quantization, self.bucket_aspect_tolerance, self.max_resolution
         )
 
-    def __get_bucket(self, aspect: float, target_resolution: int) -> tuple[int, int]:
-        # Single source of truth for the aspect->crop snap (shared with predictors).
-        return nearest_rung_resolution(
-            aspect, target_resolution, self.bucket_resolutions, self.bucket_aspects
-        )
+    def __get_bucket(self, rung: int, target_resolution: int) -> tuple[int, int]:
+        # A rung renders to exactly one crop per budget. Never re-derive the rung from
+        # an aspect here: that is the round-trip that let a rung's members scatter
+        # across buckets and broke the planner's populations.
+        return self.rung_resolutions[target_resolution][rung]
 
     @staticmethod
     def __is_fixed_resolution(target_resolutions: str) -> bool:
@@ -213,7 +220,7 @@ class AspectBucketing(
             f"{len(possible_fixed_resolutions)} fixed resolutions, {len(possible_frames)} frame variants"
         )
 
-        self.bucket_resolutions, self.bucket_aspects = \
+        self.bucket_resolutions, self.bucket_aspects, self.rung_resolutions = \
             self.__create_automatic_buckets(list(possible_target_resolutions))
 
         self.flattened_possible_resolutions = list(
@@ -223,32 +230,31 @@ class AspectBucketing(
             self.flattened_possible_resolutions = \
                 list((f, *r) for f, r in itertools.product(possible_frames, self.flattened_possible_resolutions))
 
-        # Plan population rebalancing once, while bucket_aspects is still a plain
-        # dict of float lists (before the numpy conversion below). Populations are
-        # budget- and variation-invariant, so a single plan serves every epoch.
-        # In consumer mode the plan was made upstream and arrives per-row as a tag,
-        # so we skip our own planning entirely.
-        if self.override_aspect_in_name is None and self._keep is None:
+        # Plan population rebalancing once. Rung populations are budget- and
+        # variation-invariant -- items are classified against CANONICAL_RUNG_ASPECTS,
+        # which no budget touches -- so a single plan serves every epoch and every
+        # budget. In consumer mode the plan was made upstream and arrives per-row as a
+        # tag, so we skip our own planning entirely.
+        if self.override_rung_in_name is None and self._keep is None:
             self.__compute_rebalance_plan(variation)
-
-        self.bucket_aspects = {k: np.array(v) for (k, v) in self.bucket_aspects.items()}
 
     def __compute_rebalance_plan(self, variation: int) -> None:
         n = cast(int, self._get_previous_length(self.resolution_in_name))
         keep = [True] * n
-        override: list[float | None] = [None] * n
+        override: list[int | None] = [None] * n
         repeat = [1] * n
 
         if not self.bucket_aspects:
             # only fixed WxH resolutions: nothing to bucket / rebalance
-            self._keep, self._override_aspect, self._repeat = keep, override, repeat
+            self._keep, self._override_rung, self._repeat = keep, override, repeat
             return
 
-        # Canonical aspect rungs from a reference budget. Rung membership is the
-        # same at every budget, so the choice of reference is immaterial; the
-        # largest budget minimizes quantization distortion.
-        reference_budget = max(self.bucket_aspects)
-        self.rung_aspects = list(self.bucket_aspects[reference_budget])
+        # Plan over EFFECTIVE rungs -- canonical rungs pooled where every budget
+        # renders them to the same crop. They cannot land in different batches, so
+        # planning them apart would understate each one's population and trigger
+        # borrows that were never needed.
+        effective = group_effective_rungs(self.rung_resolutions)
+        self.rung_aspects = list(effective.aspects)
 
         # Plan only over budget-based items; fixed-WxH items bypass bucketing and
         # keep their defaults (kept, no override, no repeat).
@@ -270,10 +276,14 @@ class AspectBucketing(
         plan = plan_rebalance(budget_aspects, self.rung_aspects, self.min_bucket_tiers, self.batch_size)
         for j, i in enumerate(budget_indices):
             keep[i] = plan.keep[j]
-            override[i] = plan.override_aspect[j]
+            # Store the CANONICAL rung: get_item indexes the per-budget rung table
+            # directly, and any member of an effective group renders identically at
+            # every budget, so the canonical index is the unambiguous form to carry.
+            effective_rung = plan.override_rung[j]
+            override[i] = None if effective_rung is None else effective.canonical[effective_rung]
             repeat[i] = plan.repeat[j]
 
-        self._keep, self._override_aspect, self._repeat = keep, override, repeat
+        self._keep, self._override_rung, self._repeat = keep, override, repeat
         self.__log_diagnostics(plan)
 
     def __log_diagnostics(self, plan: RebalancePlan) -> None:
@@ -311,15 +321,17 @@ class AspectBucketing(
             else:
                 budget = rand.choice(target_resolutions)
             # Honor a planned rung override (donate / borrow-move / borrow-copy
-            # duplicate); otherwise snap to the bucket nearest the image's native
-            # aspect, as upstream does. The override comes from an upstream planner
-            # tag in consumer mode, else from our own plan.
-            if self.override_aspect_in_name is not None:
-                override = self._get_previous_item(variation, self.override_aspect_in_name, index)
+            # duplicate); otherwise take the rung nearest the image's native aspect.
+            # The override comes from an upstream planner tag in consumer mode, else
+            # from our own plan. Either way it is a rung *index*, so the row lands in
+            # the same rung whichever budget this epoch drew -- only the rendering of
+            # that rung differs, which is what keeps the planner's populations true.
+            if self.override_rung_in_name is not None:
+                override = self._get_previous_item(variation, self.override_rung_in_name, index)
             else:
-                override = self._override_aspect[index] if self._override_aspect is not None else None
-            snap_aspect = override if override is not None else aspect
-            target_resolution = self.__get_bucket(snap_aspect, budget)
+                override = self._override_rung[index] if self._override_rung is not None else None
+            rung = override if override is not None else nearest_rung(aspect)
+            target_resolution = self.__get_bucket(rung, budget)
 
         target_aspect = target_resolution[-2] / target_resolution[-1]
 

@@ -9,8 +9,8 @@ from mgds.util.bucketRebalancing import (
     RebalancePlan,
     build_bucket_resolutions,
     format_histogram,
+    group_effective_rungs,
     plan_rebalance,
-    reference_rung_aspects,
 )
 from mgds.util.imageAspect import read_image_aspect
 
@@ -25,7 +25,7 @@ class AspectBucketRebalance(
     each image's (EXIF-corrected) aspect ratio straight from the file header,
     classifies every aspect rung against the configured tiers, and:
 
-    - emits per-row ``keep`` / ``repeat`` / ``override_aspect`` tags
+    - emits per-row ``keep`` / ``repeat`` / ``override_rung`` tags
       (drop / repeat / donate / borrow-move), and
     - for **borrow-copy**, appends *extra* duplicate rows -- same image path and
       concept, tagged with the borrow rung's aspect -- so the donor trains at both
@@ -36,7 +36,7 @@ class AspectBucketRebalance(
     borrow crop, with no cache changes and no dependence on ``image_variations``.
 
     Downstream, ``AspectBucketing`` runs in *consumer mode*: it does no planning of
-    its own and simply snaps each row to ``override_aspect_out_name`` when set.
+    its own and simply renders ``override_rung_out_name`` at the row's budget.
 
     Aspect ratios are read from file headers here (cheap, no decode) rather than
     from the decoded tensors ``AspectBucketing`` would see; the two agree for all
@@ -60,7 +60,7 @@ class AspectBucketRebalance(
             concept_out_name: str,
             keep_out_name: str,
             repeat_out_name: str,
-            override_aspect_out_name: str,
+            override_rung_out_name: str,
             max_resolution: int | None = None,
     ):
         super(AspectBucketRebalance, self).__init__()
@@ -71,11 +71,16 @@ class AspectBucketRebalance(
         self.enable_target_resolutions_override_in_name = enable_target_resolutions_override_in_name
         self.target_resolutions_override_in_name = target_resolutions_override_in_name
 
+        # These no longer decide which rung an image is in -- that is answered by the
+        # budget-free canonical ladder. They are needed for the strictly weaker
+        # question of which rungs are INDISTINGUISHABLE, i.e. render to the same crop
+        # at every budget and so should be planned as one unit (see
+        # group_effective_rungs). Must match AspectBucketing's values or the two will
+        # pool rungs differently; that costs plan quality, never correctness, because
+        # the rung index on the wire is canonical and renders the same either way.
         self.quantization = quantization
-        # Must match AspectBucketing.max_resolution so both agree on rung membership
-        # after capping (build_bucket_resolutions is the shared source of truth).
-        self.max_resolution = max_resolution
         self.bucket_aspect_tolerance = max(0.0, bucket_aspect_tolerance)
+        self.max_resolution = max_resolution
         self.batch_size = max(1, batch_size)
         self.min_bucket_tiers = list(min_bucket_tiers) if min_bucket_tiers else []
         self.image_extensions = {ext.lower() for ext in image_extensions}
@@ -84,14 +89,14 @@ class AspectBucketRebalance(
         self.concept_out_name = concept_out_name
         self.keep_out_name = keep_out_name
         self.repeat_out_name = repeat_out_name
-        self.override_aspect_out_name = override_aspect_out_name
+        self.override_rung_out_name = override_rung_out_name
 
         # Output-row state, computed once in start(). Each output row maps back to a
         # source (upstream) row via _src_index; copy rows reuse their donor's source.
         self._src_index: list[int] = []
         self._keep: list[bool] = []
         self._repeat: list[int] = []
-        self._override: list[float | None] = []
+        self._override: list[int | None] = []
 
     def length(self) -> int:
         return len(self._src_index)
@@ -110,7 +115,7 @@ class AspectBucketRebalance(
             self.concept_out_name,
             self.keep_out_name,
             self.repeat_out_name,
-            self.override_aspect_out_name,
+            self.override_rung_out_name,
         ]
 
     @staticmethod
@@ -165,14 +170,22 @@ class AspectBucketRebalance(
         self._repeat = [1] * n
         self._override = [None] * n
 
-        rung_aspects = reference_rung_aspects(
-            build_bucket_resolutions(
-                self.__collect_budgets(variation), self.quantization, self.bucket_aspect_tolerance, self.max_resolution
-            )[1]
-        )
-        if not rung_aspects:
+        # Classification is the unquantized canonical ladder, shared with
+        # AspectBucketing, so a plan made here means the same thing at whatever budget
+        # the row is finally cropped at. The budgets are used only to pool rungs no
+        # budget can tell apart (see group_effective_rungs), never to decide rung
+        # membership -- deriving the rungs from a budget's ladder is the bug this
+        # module's plan used to carry.
+        budgets = self.__collect_budgets(variation)
+        if not budgets:
             # only fixed WxH resolutions: nothing to bucket / rebalance
             return
+        effective = group_effective_rungs(
+            build_bucket_resolutions(
+                budgets, self.quantization, self.bucket_aspect_tolerance, self.max_resolution
+            )[2]
+        )
+        rung_aspects = list(effective.aspects)
 
         budget_indices: list[int] = []
         budget_aspects: list[float] = []
@@ -194,16 +207,20 @@ class AspectBucketRebalance(
         plan = plan_rebalance(budget_aspects, rung_aspects, self.min_bucket_tiers, self.batch_size)
         for j, i in enumerate(budget_indices):
             self._keep[i] = plan.keep[j]
-            self._override[i] = plan.override_aspect[j]
+            # Emit the CANONICAL rung: the consumer indexes its own per-budget rung
+            # table with it, and every member of an effective group renders the same
+            # crop at every budget, so this is the unambiguous form to put on the wire.
+            effective_rung = plan.override_rung[j]
+            self._override[i] = None if effective_rung is None else effective.canonical[effective_rung]
             self._repeat[i] = plan.repeat[j]
 
         # Append a re-cropped duplicate row per borrow-copy, sharing the donor's
         # source row but snapped to the borrow rung's aspect.
-        for donor_j, aspect in plan.copies:
+        for donor_j, rung in plan.copies:
             self._src_index.append(budget_indices[donor_j])
             self._keep.append(True)
             self._repeat.append(1)
-            self._override.append(aspect)
+            self._override.append(effective.canonical[rung])
 
         self.__log_diagnostics(plan)
 
@@ -228,5 +245,5 @@ class AspectBucketRebalance(
             self.concept_out_name: self._get_previous_item(variation, self.concept_in_name, src),
             self.keep_out_name: self._keep[index],
             self.repeat_out_name: self._repeat[index],
-            self.override_aspect_out_name: self._override[index],
+            self.override_rung_out_name: self._override[index],
         }

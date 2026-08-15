@@ -436,7 +436,7 @@ def _make_rebalance(store, tiers):
         concept_out_name="concept",
         keep_out_name="bucket_keep",
         repeat_out_name="bucket_repeat",
-        override_aspect_out_name="bucket_override_aspect",
+        override_rung_out_name="bucket_override_rung",
     )
     _patch_io(module, store)
     return module
@@ -459,7 +459,7 @@ def _consumer_bucketing(store):
         min_bucket_tiers=[],                       # consumer: no self-planning
         keep_out_name=None,
         repeat_out_name=None,
-        override_aspect_in_name="bucket_override_aspect",
+        override_rung_in_name="bucket_override_rung",
     )
     _patch_io(module, store)
     return module
@@ -497,8 +497,8 @@ def test_e2e_borrow_copy_mints_duplicate_rows_through_full_chain():
         assert all(r["bucket_repeat"] == 1 for r in rows)        # copy repeats nobody
         copy_rows = rows[n:]
         assert all(r["image_path"] in paths[:8] for r in copy_rows)  # donors are squares
-        assert all(r["bucket_override_aspect"] is not None for r in copy_rows)
-        assert all(rows[i]["bucket_override_aspect"] is None for i in range(n))  # originals untouched
+        assert all(r["bucket_override_rung"] is not None for r in copy_rows)
+        assert all(rows[i]["bucket_override_rung"] is None for i in range(n))  # originals untouched
 
     # feed the (expanded) rows into AspectBucketing in consumer mode
     src_index = [paths.index(r["image_path"]) for r in rows]
@@ -508,7 +508,7 @@ def test_e2e_borrow_copy_mints_duplicate_rows_through_full_chain():
         "settings.target_frames": ["1"] * len(rows),
         "concept.enable_override": [False] * len(rows),
         "concept.resolution_override": ["512"] * len(rows),
-        "bucket_override_aspect": [r["bucket_override_aspect"] for r in rows],
+        "bucket_override_rung": [r["bucket_override_rung"] for r in rows],
     }
     bucketing = _consumer_bucketing(consumer_store)
     bucketing.start(0)
