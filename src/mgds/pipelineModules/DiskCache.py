@@ -143,20 +143,53 @@ class DiskCache(
         variations = self.group_variations[group_key]
         return os.path.join(self.cache_dir, group_key, "variation-" + str(in_variation % variations))
 
-    def __is_caching_done(self, group_key: str, in_variation: int):
+    def __load_cached_aggregate(self, group_key: str, in_variation: int) -> list | None:
+        """The cached ``aggregate.pt`` for a group/variation, or ``None`` when the
+        cache is absent, unreadable, or **stale** -- i.e. when it must be rebuilt.
+
+        Staleness here means one thing: length. ``aggregate.pt`` is a positional
+        list with one entry per row of ``group_indices``, and nothing on disk
+        records how many rows it was built from. Reuse it after the concept's
+        population changed (an image added to or removed from the concept dir) and
+        ``get_item`` indexes past its end -- an ``IndexError`` raised deep in the
+        dataloader, one module and many frames away from the actual cause. Checking
+        the length here turns that crash into a rebuild.
+
+        This cannot catch a *same-length* change (an edited image, a reworded
+        caption): identical row counts produce an identical-length aggregate. That
+        dimension belongs to whoever owns the cache directory -- OneTrainer salts
+        the path by dataset identity (``modules/util/dataset_key.py``). The two are
+        complementary, not alternatives: the salt segregates changed *content*, this
+        check catches a changed *population* under an unchanged salt.
+
+        A rebuild overwrites entries ``0..N-1``; higher-numbered split files left by
+        a longer previous build are never indexed again (``aggregate.pt`` is the sole
+        authority on length), so they are inert -- wasted bytes, not wrong tensors.
+        """
         cache_dir = self.__get_cache_dir(group_key, in_variation)
+        if not os.path.isdir(cache_dir):
+            return None
 
-        cache_exists = False
-        caching_done = False
+        aggregate_path = os.path.join(cache_dir, 'aggregate.pt')
+        if not os.path.isfile(aggregate_path):
+            return None
 
-        if os.path.isdir(cache_dir):
-            with os.scandir(cache_dir) as path_iter:
-                cache_exists = any(path_iter)
+        try:
+            aggregate = torch.load(
+                os.path.realpath(aggregate_path), weights_only=False, map_location=self.pipeline.device)
+        except Exception:  # noqa: BLE001 - truncated/corrupt/unpicklable cache: rebuild rather than die
+            return None
 
-            aggregate_path = os.path.join(cache_dir, 'aggregate.pt')
-            caching_done = os.path.exists(aggregate_path) and os.path.isfile(aggregate_path)
+        expected = len(self.group_indices[group_key])
+        if not isinstance(aggregate, list) or len(aggregate) != expected:
+            print(
+                f"[DiskCache] discarding stale {self.cache_label} cache: "
+                f"{cache_dir} holds {len(aggregate) if isinstance(aggregate, list) else '?'} items, "
+                f"the concept now has {expected} -- re-caching"
+            )
+            return None
 
-        return cache_exists and caching_done
+        return aggregate
 
     def __clone_for_cache(self, x: Any):
         if isinstance(x, torch.Tensor):
@@ -182,8 +215,12 @@ class DiskCache(
 
             variations = self.group_variations[group_key]
             for in_variation in [(x % variations) for x in range(start_variation, end_variation + 1, 1)]:
+                if self.aggregate_cache[group_key][in_variation] is not None:
+                    continue  # this variation was already validated/built in an earlier pass
+
                 cache_dir = self.__get_cache_dir(group_key, in_variation)
-                if not self.__is_caching_done(group_key, in_variation):
+                cached = self.__load_cached_aggregate(group_key, in_variation)
+                if cached is None:
                     if not before_cache_fun_called and self.before_cache_fun is not None:
                         before_cache_fun_called = True
                         self.before_cache_fun()
@@ -240,9 +277,13 @@ class DiskCache(
                         time.perf_counter() - __cache_t0,
                     )
 
-                if self.aggregate_cache[group_key][in_variation] is None:
-                    self.aggregate_cache[group_key][in_variation] = \
-                        torch.load(os.path.realpath(os.path.join(cache_dir, 'aggregate.pt')), weights_only=False, map_location=self.pipeline.device)
+                    # Read back rather than keeping the in-memory build buffer: the
+                    # round-trip is what normalizes every entry onto pipeline.device.
+                    cached = torch.load(
+                        os.path.realpath(os.path.join(cache_dir, 'aggregate.pt')),
+                        weights_only=False, map_location=self.pipeline.device)
+
+                self.aggregate_cache[group_key][in_variation] = cached
 
     def __get_input_index(self, out_variation: int, out_index: int) -> tuple[str, int, int, int]:
         offset = 0
