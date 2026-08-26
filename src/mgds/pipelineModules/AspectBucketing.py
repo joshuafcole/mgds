@@ -39,6 +39,7 @@ class AspectBucketing(
             scale_resolution_out_name: str,
             crop_resolution_out_name: str,
             possible_resolutions_out_name: str,
+            bucket_aspect_tolerance: float = 0.0,
     ):
         super(AspectBucketing, self).__init__()
 
@@ -54,6 +55,7 @@ class AspectBucketing(
         self.scale_resolution_out_name = scale_resolution_out_name
         self.crop_resolution_out_name = crop_resolution_out_name
         self.possible_resolutions_out_name = possible_resolutions_out_name
+        self.bucket_aspect_tolerance = max(0.0, bucket_aspect_tolerance)
 
         self.bucket_resolutions = {}
         self.bucket_aspects = {}
@@ -105,11 +107,57 @@ class AspectBucketing(
             # remove duplicates
             new_resolutions = list(set(new_resolutions))
 
+            # optionally collapse near-identical aspects onto a shared bucket
+            new_resolutions = self.__collapse_close_aspects(new_resolutions)
+
             # add to lists
             possible_resolutions[target_resolution] = new_resolutions
             possible_aspects[target_resolution] = [h / w for (h, w) in new_resolutions]
 
         return possible_resolutions, possible_aspects
+
+    def __collapse_close_aspects(
+            self,
+            resolutions: list[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        """Merge buckets whose aspect ratios differ by no more than the tolerance.
+
+        Every bucket costs samples to drop-last, and the loss falls hardest on
+        small datasets, where a bucket may hold fewer images than one batch. Two
+        buckets that differ by e.g. 1.3333 vs 1.3125 are not meaningfully
+        different crops, but they are different batches.
+
+        A group is bounded by its *anchor* -- its narrowest member -- rather than
+        by the member added before it. Chaining off the previous member instead
+        would let a run of individually-close ratios merge into one group whose
+        total spread is arbitrarily larger than the tolerance, which is not what
+        the knob promises: with this rule, every resolution is within
+        ``bucket_aspect_tolerance`` of its group's anchor.
+
+        A tolerance of ``0`` short-circuits and reproduces the exact bucket set,
+        so the default changes nothing.
+        """
+        if self.bucket_aspect_tolerance <= 0 or len(resolutions) <= 1:
+            return resolutions
+
+        def aspect(resolution: tuple[int, int]) -> float:
+            return resolution[0] / resolution[1]
+
+        groups: list[list[tuple[int, int]]] = []
+        for resolution in sorted(resolutions, key=aspect):
+            if groups and aspect(resolution) - aspect(groups[-1][0]) <= self.bucket_aspect_tolerance:
+                groups[-1].append(resolution)
+            else:
+                groups.append([resolution])
+
+        # Represent each group by the member closest to the group's mean aspect,
+        # so collapsing never shifts a bucket further than the tolerance itself.
+        collapsed = []
+        for group in groups:
+            mean_aspect = sum(aspect(resolution) for resolution in group) / len(group)
+            collapsed.append(min(group, key=lambda resolution: abs(aspect(resolution) - mean_aspect)))
+
+        return collapsed
 
     def __get_bucket(self, rand: Random, h: int, w: int, target_resolution: int) -> tuple[int, int]:
         aspect = h / w
