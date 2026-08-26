@@ -2,6 +2,7 @@ from transformers import CLIPTokenizer, T5Tokenizer, T5TokenizerFast, GemmaToken
 
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.RandomAccessPipelineModule import RandomAccessPipelineModule
+from mgds.util.tokenizerLock import tokenizer_lock
 
 from typing import Callable
 
@@ -74,13 +75,18 @@ class Tokenize(
                 **self.apply_chat_template_kwargs,
             )
 
-        tokenizer_output = self.tokenizer(
-            text,
-            padding='max_length',
-            truncation=True,
-            max_length=max_length,
-            return_tensors="pt",
-        )
+        # Held across the whole encode, not just the padding/truncation setup: the
+        # collision is between one thread installing the strategy and another
+        # already inside encode, so locking only the mutation would not close it.
+        # DiskCache runs this module on `dataloader_threads` workers.
+        with tokenizer_lock(self.tokenizer):
+            tokenizer_output = self.tokenizer(
+                text,
+                padding='max_length',
+                truncation=True,
+                max_length=max_length,
+                return_tensors="pt",
+            )
 
         tokens = tokenizer_output.input_ids.to(self.pipeline.device)
         mask = tokenizer_output.attention_mask.to(self.pipeline.device)
