@@ -57,6 +57,7 @@ def test_disabled_probe_is_free_of_side_effects(monkeypatch, tmp_path):
     probe.cache_image(100, 0.5)
     probe.cache_variation("lat", 0, 0, 1, 1.0)
     assert probe.should_profile(0) is False
+    assert probe.should_profile(999_999, tokens=999_999) is False
 
     assert not out.exists()
 
@@ -148,6 +149,51 @@ def test_step_lifecycle_records_wall_clock_regions(monkeypatch, tmp_path):
     assert row["recompiles"] is None  # torch is None -> dynamo counters unreadable
     assert row["data_wait_ms"] is None  # first step, no previous step_end yet
 
+
+# ---- OT_PROFILE_MIN_TOKENS latch --------------------------------------------
+
+def test_profile_min_tokens_latches_once(monkeypatch, tmp_path):
+    """Fires on the first qualifying step, and never again."""
+    out = tmp_path / "out.jsonl"
+    monkeypatch.setenv("OT_PERF", "1")
+    monkeypatch.setenv("OT_PERF_OUT", str(out))
+    monkeypatch.setenv("OT_PROFILE_MIN_TOKENS", "1000")
+    monkeypatch.setattr(perf_probe, "torch", None)
+    probe = PerfProbe()
+
+    assert probe.should_profile(0, tokens=500) is False    # below threshold
+    assert probe.should_profile(1, tokens=1000) is True    # first qualifying step -- fires
+    assert probe.should_profile(2, tokens=5000) is False   # latched: never fires again
+    assert probe.should_profile(3, tokens=1000) is False
+
+
+def test_profile_min_tokens_respects_warmup_floor(monkeypatch, tmp_path):
+    """OT_PROFILE_STEP acts as a warmup floor under token-threshold mode."""
+    out = tmp_path / "out.jsonl"
+    monkeypatch.setenv("OT_PERF", "1")
+    monkeypatch.setenv("OT_PERF_OUT", str(out))
+    monkeypatch.setenv("OT_PROFILE_MIN_TOKENS", "1000")
+    monkeypatch.setenv("OT_PROFILE_STEP", "5")
+    monkeypatch.setattr(perf_probe, "torch", None)
+    probe = PerfProbe()
+
+    # qualifying tokens, but before the warmup floor -- must not fire yet
+    assert probe.should_profile(3, tokens=5000) is False
+    assert probe.should_profile(5, tokens=5000) is True
+    assert probe.should_profile(6, tokens=5000) is False
+
+
+def test_profile_step_exact_match_when_min_tokens_unset(monkeypatch, tmp_path):
+    out = tmp_path / "out.jsonl"
+    monkeypatch.setenv("OT_PERF", "1")
+    monkeypatch.setenv("OT_PERF_OUT", str(out))
+    monkeypatch.setenv("OT_PROFILE_STEP", "10")
+    monkeypatch.setattr(perf_probe, "torch", None)
+    probe = PerfProbe()
+
+    assert probe.should_profile(9) is False
+    assert probe.should_profile(10) is True
+    assert probe.should_profile(10) is False  # latched
 
 
 def test_disabled_cache_variation_does_not_touch_accumulator_state(monkeypatch, tmp_path):

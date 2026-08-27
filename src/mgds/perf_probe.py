@@ -40,6 +40,12 @@ class PerfProbe:
         self.out_path = os.environ.get("OT_PERF_OUT", "ot_perf.jsonl")
         # step index at which to dump a full torch.profiler chrome trace (-1 = never)
         self.profile_step = int(os.environ.get("OT_PROFILE_STEP", "-1"))
+        # alternatively, capture the FIRST step (at/after profile_step, which then acts as a
+        # compile-warmup floor) whose latent token count >= this threshold. Lets us trace the
+        # first VRAM-saturating high-res step without knowing its exact global index up front --
+        # essential when a saturating run is ~0.01 it/s and waiting for a fixed late step is hours.
+        self.profile_min_tokens = int(os.environ.get("OT_PROFILE_MIN_TOKENS", "0"))
+        self._profiled = False  # latch: capture exactly one trace
         self._cuda = bool(self.enabled and torch is not None and torch.cuda.is_available())
 
         # per-step (main thread) state
@@ -168,9 +174,25 @@ class PerfProbe:
         self._last_step_end = now
         self._step_idx = -1
 
-    def should_profile(self, step_idx: int) -> bool:
-        """True for the one step that should capture a full chrome trace."""
-        return self.enabled and step_idx == self.profile_step
+    def should_profile(self, step_idx: int, tokens: int | None = None) -> bool:
+        """True for the one step that should capture a full chrome trace.
+
+        Two modes (latched so it fires exactly once):
+          * OT_PROFILE_MIN_TOKENS<=0 (default): exact match on OT_PROFILE_STEP.
+          * OT_PROFILE_MIN_TOKENS>0: first step at/after OT_PROFILE_STEP (warmup floor,
+            0 if unset) whose ``tokens`` reaches the threshold -- catches the first
+            high-res / VRAM-saturating bucket without pinning an exact step index.
+        """
+        if not self.enabled or self._profiled:
+            return False
+        if self.profile_min_tokens > 0:
+            floor = self.profile_step if self.profile_step >= 0 else 0
+            hit = step_idx >= floor and tokens is not None and tokens >= self.profile_min_tokens
+        else:
+            hit = step_idx == self.profile_step
+        if hit:
+            self._profiled = True
+        return hit
 
     def _read_recompiles_delta(self) -> int | None:
         if torch is None:
