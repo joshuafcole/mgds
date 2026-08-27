@@ -1,12 +1,21 @@
 import itertools
-import math
-from random import Random
 from typing import Any
-
-import numpy as np
 
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.RandomAccessPipelineModule import RandomAccessPipelineModule
+from mgds.util.bucketRebalancing import (
+    ASPECT_LADDER,
+    CANONICAL_RUNG_ASPECTS,
+    BucketTier,
+    RebalancePlan,
+    build_bucket_resolutions,
+    collapse_close_aspects,
+    format_histogram,
+    group_effective_rungs,
+    nearest_rung,
+    plan_rebalance,
+    quantize_resolution,
+)
 
 
 class AspectBucketing(
@@ -14,18 +23,8 @@ class AspectBucketing(
     RandomAccessPipelineModule,
 ):
 
-    # all possible target aspect ratios
-    all_possible_input_aspects = [
-        (1.0, 1.0),
-        (1.0, 1.25),
-        (1.0, 1.5),
-        (1.0, 1.75),
-        (1.0, 2.0),
-        (1.0, 2.5),
-        (1.0, 3.0),
-        (1.0, 3.5),
-        (1.0, 4.0),
-    ]
+    # all possible target aspect ratios (canonical ladder; shared with the planner)
+    all_possible_input_aspects = ASPECT_LADDER
 
     def __init__(
             self,
@@ -40,6 +39,11 @@ class AspectBucketing(
             crop_resolution_out_name: str,
             possible_resolutions_out_name: str,
             bucket_aspect_tolerance: float = 0.0,
+            batch_size: int = 1,
+            min_bucket_tiers: list[BucketTier] | None = None,
+            keep_out_name: str | None = None,
+            repeat_out_name: str | None = None,
+            max_resolution: int | None = None,
     ):
         super(AspectBucketing, self).__init__()
 
@@ -57,9 +61,32 @@ class AspectBucketing(
         self.possible_resolutions_out_name = possible_resolutions_out_name
         self.bucket_aspect_tolerance = max(0.0, bucket_aspect_tolerance)
 
+        # Hard cap on a bucket's longest edge (pixels, None => uncapped). Keeps
+        # extreme aspect rungs inside a model's positional-embedding range; see
+        # build_bucket_resolutions / clamp_resolution_to_max.
+        self.max_resolution = max_resolution
+
+        # Population-aware rebalancing (opt-in). With no tiers and no keep/repeat
+        # out names wired, behaviour is identical to before except for a population
+        # histogram printed once per start().
+        self.batch_size = max(1, batch_size)
+        self.min_bucket_tiers = list(min_bucket_tiers) if min_bucket_tiers else []
+        self.keep_out_name = keep_out_name
+        self.repeat_out_name = repeat_out_name
+
         self.bucket_resolutions = {}
         self.bucket_aspects = {}
+        # budget -> one concrete crop per CANONICAL_RUNG_ASPECTS index. THE snap
+        # table: classification is budget-free, only the rendering is per-budget.
+        self.rung_resolutions: dict[int, list[tuple[int, int]]] = {}
         self.flattened_possible_resolutions = []
+
+        # Per-item rebalance decisions, computed once in start() (None => not yet
+        # planned / no buckets => prior behaviour). Indexed by item index.
+        self.rung_aspects: list[float] = list(CANONICAL_RUNG_ASPECTS)
+        self._keep: list[bool] | None = None
+        self._override_rung: list[int | None] | None = None
+        self._repeat: list[int] | None = None
 
     def length(self) -> int:
         return self._get_previous_length(self.resolution_in_name)
@@ -74,47 +101,27 @@ class AspectBucketing(
         ]
 
     def get_outputs(self) -> list[str]:
-        return [self.scale_resolution_out_name, self.crop_resolution_out_name, self.possible_resolutions_out_name]
+        outputs = [self.scale_resolution_out_name, self.crop_resolution_out_name, self.possible_resolutions_out_name]
+        if self.keep_out_name is not None:
+            outputs.append(self.keep_out_name)
+        if self.repeat_out_name is not None:
+            outputs.append(self.repeat_out_name)
+        return outputs
 
     def __quantize_resolution(self, resolution: tuple[float, float], quantization: int) -> tuple[int, int]:
-        return (
-            round(resolution[0] / quantization) * quantization,
-            round(resolution[1] / quantization) * quantization,
-        )
+        return quantize_resolution(resolution, quantization)
 
     def __create_automatic_buckets(
             self,
             target_resolutions: list[int],
-    ) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[float]]]:
-
-        possible_resolutions = {}
-        possible_aspects = {}
-
-        for target_resolution in target_resolutions:
-            # normalize to the same pixel count
-            new_resolutions = [(
-                h / math.sqrt(h * w) * target_resolution,
-                w / math.sqrt(h * w) * target_resolution
-            ) for (h, w) in self.all_possible_input_aspects]
-
-            # add inverted dimensions
-            new_resolutions = new_resolutions + [(w, h) for (h, w) in new_resolutions]
-
-            # quantization
-            new_resolutions = [self.__quantize_resolution(resolution, self.quantization) for resolution in
-                               new_resolutions]
-
-            # remove duplicates
-            new_resolutions = list(set(new_resolutions))
-
-            # optionally collapse near-identical aspects onto a shared bucket
-            new_resolutions = self.__collapse_close_aspects(new_resolutions)
-
-            # add to lists
-            possible_resolutions[target_resolution] = new_resolutions
-            possible_aspects[target_resolution] = [h / w for (h, w) in new_resolutions]
-
-        return possible_resolutions, possible_aspects
+    ) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[float]], dict[int, list[tuple[int, int]]]]:
+        # Delegate to the shared ladder builder so the rebalancing planner and this
+        # module agree, bit-for-bit, on which rung an image lands in. The third
+        # return value is the per-budget rung table: one concrete crop per canonical
+        # rung, which is what get_item snaps through.
+        return build_bucket_resolutions(
+            target_resolutions, self.quantization, self.bucket_aspect_tolerance, self.max_resolution
+        )
 
     def __collapse_close_aspects(
             self,
@@ -127,42 +134,35 @@ class AspectBucketing(
         buckets that differ by e.g. 1.3333 vs 1.3125 are not meaningfully
         different crops, but they are different batches.
 
-        A group is bounded by its *anchor* -- its narrowest member -- rather than
-        by the member added before it. Chaining off the previous member instead
-        would let a run of individually-close ratios merge into one group whose
-        total spread is arbitrarily larger than the tolerance, which is not what
-        the knob promises: with this rule, every resolution is within
-        ``bucket_aspect_tolerance`` of its group's anchor.
-
-        A tolerance of ``0`` short-circuits and reproduces the exact bucket set,
-        so the default changes nothing.
+        Delegates to the shared primitive so the bucket ladder built here and the
+        one the planner reasons about can never diverge; see
+        ``collapse_close_aspects_map`` for the anchor-bounded grouping rule.
         """
-        if self.bucket_aspect_tolerance <= 0 or len(resolutions) <= 1:
-            return resolutions
+        return collapse_close_aspects(resolutions, self.bucket_aspect_tolerance)
 
-        def aspect(resolution: tuple[int, int]) -> float:
-            return resolution[0] / resolution[1]
+    def __get_bucket(self, rung: int, target_resolution: int) -> tuple[int, int]:
+        # A rung renders to exactly one crop per budget. Never re-derive the rung
+        # from an aspect here: that round-trip is what lets a rung's members scatter
+        # across buckets and breaks the planner's populations.
+        return self.rung_resolutions[target_resolution][rung]
 
-        groups: list[list[tuple[int, int]]] = []
-        for resolution in sorted(resolutions, key=aspect):
-            if groups and aspect(resolution) - aspect(groups[-1][0]) <= self.bucket_aspect_tolerance:
-                groups[-1].append(resolution)
-            else:
-                groups.append([resolution])
+    @staticmethod
+    def __is_fixed_resolution(target_resolutions: str) -> bool:
+        # A single "WxH" string (no comma) is a fixed crop, not a pixel budget.
+        return 'x' in target_resolutions and ',' not in target_resolutions
 
-        # Represent each group by the member closest to the group's mean aspect,
-        # so collapsing never shifts a bucket further than the tolerance itself.
-        collapsed = []
-        for group in groups:
-            mean_aspect = sum(aspect(resolution) for resolution in group) / len(group)
-            collapsed.append(min(group, key=lambda resolution: abs(aspect(resolution) - mean_aspect)))
-
-        return collapsed
-
-    def __get_bucket(self, rand: Random, h: int, w: int, target_resolution: int) -> tuple[int, int]:
-        aspect = h / w
-        bucket_index = np.argmin(abs(self.bucket_aspects[target_resolution] - aspect))
-        return self.bucket_resolutions[target_resolution][bucket_index]
+    def __target_resolutions_string(self, variation: int, index: int) -> Any:
+        # The effective resolution spec for an item, honouring the per-concept
+        # override. Shared by start() (planning) and get_item() (execution) so both
+        # agree on which items are budget-based and which are fixed WxH.
+        target_resolutions = self._get_previous_item(variation, self.target_resolutions_in_name, index)
+        if self.enable_target_resolutions_override_in_name is not None:
+            enable_resolution_override = self._get_previous_item(
+                variation, self.enable_target_resolutions_override_in_name, index)
+            if enable_resolution_override:
+                target_resolutions = self._get_previous_item(
+                    variation, self.target_resolutions_override_in_name, index)
+        return target_resolutions
 
     def get_meta(self, variation: int, name: str) -> Any:
         if name == self.possible_resolutions_out_name:
@@ -204,7 +204,7 @@ class AspectBucketing(
             frames = self._get_previous_item(variation, self.target_frames_in_name, index)
             possible_frames.add(int(frames))
 
-        self.bucket_resolutions, self.bucket_aspects = \
+        self.bucket_resolutions, self.bucket_aspects, self.rung_resolutions = \
             self.__create_automatic_buckets(list(possible_target_resolutions))
 
         self.flattened_possible_resolutions = list(
@@ -214,20 +214,79 @@ class AspectBucketing(
             self.flattened_possible_resolutions = \
                 list((f, *r) for f, r in itertools.product(possible_frames, self.flattened_possible_resolutions))
 
-        self.bucket_aspects = {k: np.array(v) for (k, v) in self.bucket_aspects.items()}
+        # Plan population rebalancing once. Rung populations are budget- and
+        # variation-invariant -- items are classified against CANONICAL_RUNG_ASPECTS,
+        # which no budget touches -- so a single plan serves every epoch and budget.
+        if self._keep is None:
+            self.__compute_rebalance_plan(variation)
+
+    def __compute_rebalance_plan(self, variation: int) -> None:
+        n = self._get_previous_length(self.resolution_in_name)
+        keep = [True] * n
+        override: list[int | None] = [None] * n
+        repeat = [1] * n
+
+        if not self.bucket_aspects:
+            # only fixed WxH resolutions: nothing to bucket or rebalance
+            self._keep, self._override_rung, self._repeat = keep, override, repeat
+            return
+
+        # Plan over EFFECTIVE rungs -- canonical rungs pooled where every budget
+        # renders them to the same crop. They cannot land in different batches, so
+        # planning them apart would understate each one's population and trigger
+        # borrows that were never needed.
+        effective = group_effective_rungs(self.rung_resolutions)
+        self.rung_aspects = list(effective.aspects)
+
+        # Plan only over budget-based items; fixed-WxH items bypass bucketing and
+        # keep their defaults (kept, no override, no repeat).
+        budget_indices: list[int] = []
+        budget_aspects: list[float] = []
+        for index in range(n):
+            if self.__is_fixed_resolution(self.__target_resolutions_string(variation, index)):
+                continue
+            resolution = self._get_previous_item(variation, self.resolution_in_name, index)
+            budget_indices.append(index)
+            budget_aspects.append(resolution[-2] / resolution[-1])
+
+        plan = plan_rebalance(budget_aspects, self.rung_aspects, self.min_bucket_tiers, self.batch_size)
+        for j, i in enumerate(budget_indices):
+            keep[i] = plan.keep[j]
+            # Store the CANONICAL rung: get_item indexes the per-budget rung table
+            # directly, and any member of an effective group renders identically at
+            # every budget, so the canonical index is the unambiguous form to carry.
+            effective_rung = plan.override_rung[j]
+            override[i] = None if effective_rung is None else effective.canonical[effective_rung]
+            repeat[i] = plan.repeat[j]
+
+        self._keep, self._override_rung, self._repeat = keep, override, repeat
+        self.__log_diagnostics(plan)
+
+    def __log_diagnostics(self, plan: RebalancePlan) -> None:
+        """Report what bucketing did to the dataset.
+
+        Printed whenever bucketing is active, tiers or not: the population
+        histogram is the first time a user can see that an aspect holds fewer
+        images than one batch and is about to contribute nothing.
+        """
+        if not plan.populations:
+            return
+        total = sum(plan.populations.values())
+        print(
+            f"[AspectBucketing] aspect-rung populations "
+            f"({total} budget images across {len(plan.populations)} rungs):"
+        )
+        print(format_histogram(plan.populations, plan.rung_aspects))
+        for line in plan.actions:
+            print(f"  {line}")
 
     def get_item(self, variation: int, index: int, requested_name: str = None) -> dict:
         rand = self._get_rand(variation, index)
         resolution = self._get_previous_item(variation, self.resolution_in_name, index)
-        target_resolutions = self._get_previous_item(variation, self.target_resolutions_in_name, index)
+        aspect = resolution[-2] / resolution[-1]
+        target_resolutions = self.__target_resolutions_string(variation, index)
 
-        if self.enable_target_resolutions_override_in_name is not None:
-            enable_resolution_override = self._get_previous_item(
-                variation, self.enable_target_resolutions_override_in_name, index)
-            if enable_resolution_override:
-                target_resolutions = self._get_previous_item(variation, self.target_resolutions_override_in_name, index)
-
-        if 'x' in target_resolutions and ',' not in target_resolutions:
+        if self.__is_fixed_resolution(target_resolutions):
             res = target_resolutions.strip().split('x')
             target_resolution = self.__quantize_resolution(
                 (int(res[1]), int(res[0])), self.quantization
@@ -235,10 +294,16 @@ class AspectBucketing(
         else:
             target_resolutions = [int(res.strip()) for res in target_resolutions.split(',')]
 
-            target_resolution = rand.choice(target_resolutions)
-            target_resolution = self.__get_bucket(rand, resolution[-2], resolution[-1], target_resolution)
+            budget = rand.choice(target_resolutions)
+            # Honour a planned rung override (donate / borrow-move); otherwise take
+            # the rung nearest the image's native aspect. Either way it is a rung
+            # *index*, so the row lands in the same rung whichever budget this epoch
+            # drew -- only the rendering of that rung differs, which is what keeps
+            # the planner's populations true.
+            override = self._override_rung[index] if self._override_rung is not None else None
+            rung = override if override is not None else nearest_rung(aspect)
+            target_resolution = self.__get_bucket(rung, budget)
 
-        aspect = resolution[-2] / resolution[-1]
         target_aspect = target_resolution[-2] / target_resolution[-1]
 
         if aspect > target_aspect:
@@ -261,7 +326,12 @@ class AspectBucketing(
             *target_resolution
         )
 
-        return {
+        result = {
             self.scale_resolution_out_name: scale_resolution,
             self.crop_resolution_out_name: target_resolution,
         }
+        if self.keep_out_name is not None:
+            result[self.keep_out_name] = self._keep[index] if self._keep is not None else True
+        if self.repeat_out_name is not None:
+            result[self.repeat_out_name] = self._repeat[index] if self._repeat is not None else 1
+        return result

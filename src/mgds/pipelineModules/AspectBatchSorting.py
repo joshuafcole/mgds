@@ -6,11 +6,22 @@ class AspectBatchSorting(
     PipelineModule,
     SingleVariationRandomAccessPipelineModule,
 ):
-    def __init__(self, resolution_in_name: str, names: [str], batch_size: int):
+    def __init__(
+            self,
+            resolution_in_name: str,
+            names: [str],
+            batch_size: int,
+            keep_in_name: str | None = None,
+            repeat_in_name: str | None = None,
+    ):
         super(AspectBatchSorting, self).__init__()
         self.resolution_in_name = resolution_in_name
         self.names = names
         self.batch_size = batch_size
+        # Optional population-rebalancing tags from AspectBucketing. When unset,
+        # behaviour is identical to before: no skips, no duplication.
+        self.keep_in_name = keep_in_name
+        self.repeat_in_name = repeat_in_name
 
         self.bucket_dict = {}
         self.index_list = []
@@ -19,7 +30,11 @@ class AspectBatchSorting(
         return len(self.index_list)
 
     def get_inputs(self) -> list[str]:
-        return [self.resolution_in_name] + self.names
+        inputs = [self.resolution_in_name] + self.names
+        for optional in (self.keep_in_name, self.repeat_in_name):
+            if optional is not None:
+                inputs.append(optional)
+        return inputs
 
     def get_outputs(self) -> list[str]:
         return self.names
@@ -66,12 +81,20 @@ class AspectBatchSorting(
 
             resolutions.append(resolution)
 
-        # sort samples into dict of lists, with key = resolution
+        # sort samples into dict of lists, with key = resolution, honouring the
+        # rebalance tags: a dropped item never enters a bucket, and a repeated one
+        # enters as many times as it is to be sampled.
         self.bucket_dict = {}
         for index, resolution in enumerate(resolutions):
+            if self.keep_in_name is not None and \
+                    not self._get_previous_item(self.current_variation, self.keep_in_name, index):
+                continue
+            repeat = 1
+            if self.repeat_in_name is not None:
+                repeat = max(1, self._get_previous_item(self.current_variation, self.repeat_in_name, index))
             if resolution not in self.bucket_dict:
                 self.bucket_dict[resolution] = []
-            self.bucket_dict[resolution].append(index)
+            self.bucket_dict[resolution].extend([index] * repeat)
 
     def start(self, variation: int):
         self.__sort_resolutions(variation)

@@ -11,11 +11,17 @@ class InlineAspectBatchSorting(
             resolution_in_name: str,
             names: list[str],
             batch_size: int,
+            keep_in_name: str | None = None,
+            repeat_in_name: str | None = None,
     ):
         super(InlineAspectBatchSorting, self).__init__()
         self.resolution_in_name = resolution_in_name
         self.names = names
         self.batch_size = batch_size
+        # Optional population-rebalancing tags from AspectBucketing. When unset,
+        # behaviour is identical to before: no skips, no duplication.
+        self.keep_in_name = keep_in_name
+        self.repeat_in_name = repeat_in_name
 
         self.bucket_dict = {}
         self.in_index_list = []
@@ -30,7 +36,11 @@ class InlineAspectBatchSorting(
         return self.__has_next
 
     def get_inputs(self) -> list[str]:
-        return [self.resolution_in_name] + self.names
+        inputs = [self.resolution_in_name] + self.names
+        for optional in (self.keep_in_name, self.repeat_in_name):
+            if optional is not None:
+                inputs.append(optional)
+        return inputs
 
     def get_outputs(self) -> list[str]:
         return self.names
@@ -39,7 +49,17 @@ class InlineAspectBatchSorting(
         rand = self._get_rand(variation)
 
         length = self._get_previous_length(self.resolution_in_name)
-        index_list = list(range(length))
+        # Honour the rebalance tags: a dropped item never enters the stream, and a
+        # repeated one enters as many times as it is to be sampled.
+        index_list = []
+        for index in range(length):
+            if self.keep_in_name is not None and \
+                    not self._get_previous_item(variation, self.keep_in_name, index):
+                continue
+            repeat = 1
+            if self.repeat_in_name is not None:
+                repeat = max(1, self._get_previous_item(variation, self.repeat_in_name, index))
+            index_list.extend([index] * repeat)
         rand.shuffle(index_list)
         return index_list
 
