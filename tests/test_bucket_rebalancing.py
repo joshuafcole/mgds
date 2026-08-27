@@ -24,6 +24,7 @@ from mgds.util.bucketRebalancing import (
     format_histogram,
     group_effective_rungs,
     nearest_rung,
+    nearest_rung_resolution,
     plan_bucket_sample_selection,
     plan_rebalance,
     realized_bucket_batches,
@@ -701,3 +702,15 @@ def test_realized_bucket_batches_sums_steps_per_epoch():
     batches = realized_bucket_batches(sel, BATCH)
     assert batches == {"sq": 10, "tall": 6}
     assert sum(batches.values()) == 16  # steps_per_epoch (micro-batches)
+
+
+def test_nearest_rung_resolution_is_the_shared_snap_point():
+    """The helper an external step-count predictor uses must return exactly what
+    AspectBucketing's own routing does, or the two drift apart silently."""
+    _, _, rung_resolutions = build_bucket_resolutions(
+        _REGRESSION_BUDGETS, _REGRESSION_QUANT, _REGRESSION_TOL
+    )
+    for aspect in (0.25, 0.4, 0.66, 1.0, 1.3, 2.0, 4.0):
+        for budget in _REGRESSION_BUDGETS:
+            assert nearest_rung_resolution(aspect, budget, rung_resolutions) == \
+                   rung_resolutions[budget][nearest_rung(aspect)]

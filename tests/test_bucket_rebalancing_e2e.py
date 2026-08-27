@@ -653,3 +653,86 @@ def test_e2e_variation_sorting_without_tags_is_unchanged():
     sorting.start(0)
     assert sorting.get_outputs() == ["idx"]
     assert sorting.length() == 20  # floor(10 * 2.0)
+
+
+# --------------------------------------------------------------------------- #
+# resolution_mode: "split" (default, unchanged) vs opt-in "rotate"
+# --------------------------------------------------------------------------- #
+
+def _multi_budget_bucketing(resolutions, mode):
+    module = AspectBucketing(
+        quantization=QUANT,
+        resolution_in_name="original_resolution",
+        target_resolution_in_name="settings.target_resolution",
+        enable_target_resolutions_override_in_name="concept.enable_override",
+        target_resolutions_override_in_name="concept.resolution_override",
+        target_frames_in_name="settings.target_frames",
+        frame_dim_enabled=False,
+        scale_resolution_out_name="scale_resolution",
+        crop_resolution_out_name="crop_resolution",
+        possible_resolutions_out_name="possible_resolutions",
+        bucket_aspect_tolerance=0.0,
+        resolution_mode=mode,
+    )
+    _patch_io(module, _store(resolutions, budget="512,960"))
+    module.start(0)
+    return module
+
+
+def _budget_of(crop):
+    """Recover which pixel budget a crop came from: budget == sqrt(h * w), rounded
+    to whichever of the two configured budgets is nearer."""
+    area = (crop[-2] * crop[-1]) ** 0.5
+    return min((512, 960), key=lambda budget: abs(budget - area))
+
+
+def test_e2e_rotate_trains_a_whole_epoch_at_one_budget():
+    # A spread of aspects, so "split" really does scatter them across budgets.
+    resolutions = ([(512, 512)] * 6 + [(512, 256)] * 6 + [(256, 512)] * 6)
+
+    split = _multi_budget_bucketing(resolutions, "split")
+    split_budgets = {
+        _budget_of(split.get_item(0, i)["crop_resolution"]) for i in range(len(resolutions))
+    }
+    assert len(split_budgets) == 2, "the control: split must scatter the epoch across budgets"
+
+    rotate = _multi_budget_bucketing(resolutions, "rotate")
+    rotate_budgets = {
+        _budget_of(rotate.get_item(0, i)["crop_resolution"]) for i in range(len(resolutions))
+    }
+    assert len(rotate_budgets) == 1, "rotate must train the whole epoch at one budget"
+
+
+def test_e2e_rotate_rotates_the_budget_across_epochs():
+    """One budget per epoch, but not the same one forever -- otherwise the run
+    would only ever see a single resolution."""
+    resolutions = [(512, 512)] * 4 + [(512, 256)] * 4
+    module = _multi_budget_bucketing(resolutions, "rotate")
+    seen = set()
+    for variation in range(8):
+        module.start(variation)
+        seen.add(_budget_of(module.get_item(variation, 0)["crop_resolution"]))
+    assert seen == {512, 960}, f"the budget did not rotate across epochs: {seen}"
+
+
+def test_e2e_split_is_the_default_and_is_unchanged():
+    resolutions = [(512, 512)] * 4 + [(512, 256)] * 4
+    default = _multi_budget_bucketing(resolutions, "split")
+    assert default.resolution_mode == "split"
+    explicit = AspectBucketing(
+        quantization=QUANT,
+        resolution_in_name="original_resolution",
+        target_resolution_in_name="settings.target_resolution",
+        enable_target_resolutions_override_in_name="concept.enable_override",
+        target_resolutions_override_in_name="concept.resolution_override",
+        target_frames_in_name="settings.target_frames",
+        frame_dim_enabled=False,
+        scale_resolution_out_name="scale_resolution",
+        crop_resolution_out_name="crop_resolution",
+        possible_resolutions_out_name="possible_resolutions",
+    )
+    _patch_io(explicit, _store(resolutions, budget="512,960"))
+    explicit.start(0)
+    assert explicit.resolution_mode == "split"
+    assert [default.get_item(0, i)["crop_resolution"] for i in range(len(resolutions))] == \
+           [explicit.get_item(0, i)["crop_resolution"] for i in range(len(resolutions))]

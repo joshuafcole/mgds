@@ -44,6 +44,7 @@ class AspectBucketing(
             keep_out_name: str | None = None,
             repeat_out_name: str | None = None,
             override_rung_in_name: str | None = None,
+            resolution_mode: str = "split",
             max_resolution: int | None = None,
     ):
         super(AspectBucketing, self).__init__()
@@ -81,6 +82,24 @@ class AspectBucketing(
         # whose duplicate rows can only be minted before images are loaded.
         # None => self-plan from min_bucket_tiers.
         self.override_rung_in_name = override_rung_in_name
+
+        # Multi-resolution budget selection.
+        #
+        # "split" (default, unchanged): each image picks ONE budget at random,
+        # seeded per (variation, index) -- so a single epoch scatters an aspect rung
+        # across every budget, fragmenting a small dataset into sub-batch buckets
+        # that then get dropped.
+        #
+        # "rotate": the whole epoch trains at one budget (seeded per variation, not
+        # per index), so an aspect rung is no longer split across budgets. Steps per
+        # epoch become constant and predictable, and the budget rotates as the
+        # variation advances, giving multi-scale coverage over the run instead of
+        # within each epoch.
+        #
+        # Rung membership is budget-free either way -- it is the *rendering* of a
+        # rung that differs per budget, which is why rows carry rung indices and
+        # never aspect values.
+        self.resolution_mode = resolution_mode
 
         self.bucket_resolutions = {}
         self.bucket_aspects = {}
@@ -307,7 +326,12 @@ class AspectBucketing(
         else:
             target_resolutions = [int(res.strip()) for res in target_resolutions.split(',')]
 
-            budget = rand.choice(target_resolutions)
+            if self.resolution_mode == "rotate" and len(target_resolutions) > 1:
+                # One budget for the whole epoch: seed per-variation (the index
+                # defaults to -1), so every row in the epoch picks the same budget.
+                budget = self._get_rand(variation).choice(target_resolutions)
+            else:
+                budget = rand.choice(target_resolutions)
             # Honour a planned rung override (donate / borrow-move, or a borrow-copy
             # duplicate row in consumer mode); otherwise take
             # the rung nearest the image's native aspect. Either way it is a rung
