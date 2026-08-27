@@ -21,6 +21,7 @@ from mgds.pipelineModules.AspectBatchSorting import AspectBatchSorting
 from mgds.pipelineModules.AspectBucketing import AspectBucketing
 from mgds.pipelineModules.AspectBucketRebalance import AspectBucketRebalance
 from mgds.pipelineModules.InlineAspectBatchSorting import InlineAspectBatchSorting
+from mgds.pipelineModules.VariationSorting import VariationSorting
 from mgds.util.bucketRebalancing import BORROW, BORROW_COPY, BucketTier
 
 QUANT = 64
@@ -91,19 +92,28 @@ def _run_bucketing(store, tiers, capture=False):
     return module, items, buf.getvalue()
 
 
-def _run_sorter_random_access(items, tiers_present=True, variation=0):
-    """Drive AspectBatchSorting over the AspectBucketing outputs; return index_list."""
+def _run_sorter_random_access(items, tiers_present=True, groups=None, budgets=None, variation=0):
+    """Drive AspectBatchSorting over the AspectBucketing outputs; return index_list.
+
+    ``groups`` (per-item group id) + ``budgets`` (per-item sample budget, <0 =
+    take-all) opt the sorter into bucket-aware whole-batch selection."""
     sorter_store = {
         "crop_resolution": [it["crop_resolution"] for it in items],
         "bucket_keep": [it["bucket_keep"] for it in items],
         "bucket_repeat": [it["bucket_repeat"] for it in items],
     }
+    if groups is not None:
+        sorter_store["bucket_group"] = list(groups)
+    if budgets is not None:
+        sorter_store["bucket_budget"] = list(budgets)
     sorter = AspectBatchSorting(
         resolution_in_name="crop_resolution",
         names=[],
         batch_size=BATCH,
         keep_in_name="bucket_keep" if tiers_present else None,
         repeat_in_name="bucket_repeat" if tiers_present else None,
+        group_in_name="bucket_group" if groups is not None else None,
+        budget_in_name="bucket_budget" if budgets is not None else None,
     )
     _patch_io(sorter, sorter_store)
     sorter.current_variation = variation
@@ -111,7 +121,7 @@ def _run_sorter_random_access(items, tiers_present=True, variation=0):
     return sorter.index_list
 
 
-def _run_sorter_inline(items, variation=0):
+def _run_sorter_inline(items, groups=None, budgets=None, variation=0):
     """Drive InlineAspectBatchSorting; return the flat list of emitted in-indices."""
     n = len(items)
     sorter_store = {
@@ -121,12 +131,18 @@ def _run_sorter_inline(items, variation=0):
         # a data field so get_next_item has something to carry + a stable identity
         "idx": list(range(n)),
     }
+    if groups is not None:
+        sorter_store["bucket_group"] = list(groups)
+    if budgets is not None:
+        sorter_store["bucket_budget"] = list(budgets)
     sorter = InlineAspectBatchSorting(
         resolution_in_name="crop_resolution",
         names=["idx"],
         batch_size=BATCH,
         keep_in_name="bucket_keep",
         repeat_in_name="bucket_repeat",
+        group_in_name="bucket_group" if groups is not None else None,
+        budget_in_name="bucket_budget" if budgets is not None else None,
     )
     _patch_io(sorter, sorter_store)
     sorter.current_variation = variation
@@ -469,3 +485,171 @@ def test_e2e_rebalance_skips_non_image_and_unreadable_rows():
     assert rows[2]["bucket_keep"] is True and rows[2]["bucket_override_rung"] is None
     # the readable image was classified, and its lone rung is below the tier
     assert rows[0]["bucket_keep"] is False
+
+
+# --------------------------------------------------------------------------- #
+# Scenario: bucket-aware whole-batch SAMPLES selection. A single concept
+# (group 0) with a SAMPLES budget drawn across two well-filled buckets plus one
+# sub-batch bucket. The sorter must emit only whole batches, never touch the
+# sub-batch bucket, and emit a *stable count* every epoch.
+# --------------------------------------------------------------------------- #
+
+def _samples_scenario():
+    # 20 square + 12 tall (both fill many batches) + 2 wide (sub-batch, must be
+    # excluded, never padded). One group, SAMPLES budget 16.
+    resolutions = [(512, 512)] * 20 + [(512, 256)] * 12 + [(256, 512)] * 2
+    n = len(resolutions)
+    groups = [0] * n
+    budgets = [16] * n  # SAMPLES target for the (single) group
+    return resolutions, groups, budgets
+
+
+def test_e2e_samples_selection_whole_batches_only_random_access():
+    resolutions, groups, budgets = _samples_scenario()
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+    index_list = _run_sorter_random_access(items, tiers_present=False, groups=groups, budgets=budgets)
+
+    by_bucket = Counter(items[i]["crop_resolution"] for i in index_list)
+    # every emitted bucket is a whole number of batches
+    assert all(count % BATCH == 0 for count in by_bucket.values())
+    # the 2 wide images form a sub-batch bucket -> never selected, never padded
+    wide_crop = items[32]["crop_resolution"]
+    assert by_bucket.get(wide_crop, 0) == 0
+    assert 32 not in index_list and 33 not in index_list
+    # the total is batch-aligned and near the budget (rounded to batch boundaries)
+    assert len(index_list) % BATCH == 0
+    assert 8 <= len(index_list) <= 24
+
+
+def test_e2e_samples_selection_stable_count_across_epochs():
+    # The failure mode the old runtime pad papered over: the per-epoch batch count
+    # must not wobble.
+    resolutions, groups, budgets = _samples_scenario()
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+
+    runs = [
+        _run_sorter_random_access(items, tiers_present=False, groups=groups, budgets=budgets, variation=v)
+        for v in range(4)
+    ]
+    lengths = {len(r) for r in runs}
+    assert len(lengths) == 1, f"batch count wobbled across epochs: {lengths}"
+    # per-bucket batch counts are stable too, even though membership rotates
+    per_bucket = [Counter(items[i]["crop_resolution"] for i in r) for r in runs]
+    assert all(pb == per_bucket[0] for pb in per_bucket)
+    # membership actually rotates (not the identical selection every epoch)
+    assert len({tuple(sorted(r)) for r in runs}) > 1
+
+
+def test_e2e_samples_selection_whole_batches_only_inline():
+    resolutions, groups, budgets = _samples_scenario()
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+    emitted = _run_sorter_inline(items, groups=groups, budgets=budgets)
+
+    by_bucket = Counter(items[i]["crop_resolution"] for i in emitted)
+    assert all(count % BATCH == 0 for count in by_bucket.values())
+    wide_crop = items[32]["crop_resolution"]
+    assert by_bucket.get(wide_crop, 0) == 0
+    assert len(emitted) % BATCH == 0
+
+
+def test_e2e_take_all_budget_matches_drop_last():
+    # budget < 0 ("take all whole batches") reproduces plain drop-last: the lone
+    # wide singleton is dropped, the 8 square images form two batches.
+    resolutions = [(512, 512)] * 8 + [(256, 512)] * 1
+    _, items, _ = _run_bucketing(_store(resolutions), tiers=[])
+    n = len(resolutions)
+    index_list = _run_sorter_random_access(
+        items, tiers_present=False, groups=[0] * n, budgets=[-1] * n
+    )
+    counts = Counter(index_list)
+    assert 8 not in counts            # sub-batch singleton excluded
+    assert len(index_list) == 8
+
+
+# --------------------------------------------------------------------------- #
+# VariationSorting emits the group id + budget the sorter consumes, and passes a
+# SAMPLES group's FULL population downstream (the sorter does the draw).
+# --------------------------------------------------------------------------- #
+
+def _variation_store(n, balancing, strategy, path="/a"):
+    return {
+        "idx": list(range(n)),
+        "concept.balancing": [balancing] * n,
+        "concept.balancing_strategy": [strategy] * n,
+        "concept.path": [path] * n,
+        "concept.enabled": [True] * n,
+    }
+
+
+def _make_variation_sorting(store):
+    variation_sorting = VariationSorting(
+        names=["idx"],
+        balancing_in_name="concept.balancing",
+        balancing_strategy_in_name="concept.balancing_strategy",
+        variations_group_in_name=["concept.path"],
+        group_enabled_in_name="concept.enabled",
+        group_out_name="bucket_group",
+        budget_out_name="bucket_budget",
+    )
+    _patch_io(variation_sorting, store)
+    variation_sorting.current_variation = 0
+    variation_sorting.start(0)
+    return variation_sorting
+
+
+def test_e2e_variation_sorting_samples_emits_full_population_and_budget():
+    n = 10
+    sorting = _make_variation_sorting(_variation_store(n, 4.0, "SAMPLES"))
+    # SAMPLES no longer subsets here -- the full population flows to the sorter
+    assert sorting.length() == n
+    groups = [sorting.get_item(0, i, "bucket_group")["bucket_group"] for i in range(n)]
+    budgets = [sorting.get_item(0, i, "bucket_budget")["bucket_budget"] for i in range(n)]
+    assert set(groups) == {0}    # single concept -> group id 0
+    assert set(budgets) == {4}   # the SAMPLES target, emitted as the budget tag
+    # carried names still pass through untouched
+    assert sorted(sorting.get_item(0, i, "idx")["idx"] for i in range(n)) == list(range(n))
+
+
+def test_e2e_variation_sorting_repeats_budget_is_take_all():
+    n = 5
+    sorting = _make_variation_sorting(_variation_store(n, 2.0, "REPEATS"))
+    assert sorting.length() == 10  # REPEATS still materializes floor(n * balancing)
+    budgets = {
+        sorting.get_item(0, i, "bucket_budget")["bucket_budget"]
+        for i in range(sorting.length())
+    }
+    assert budgets == {-1}         # take-all sentinel -> the sorter drop-lasts
+
+
+def test_e2e_variation_sorting_distinct_groups_get_distinct_ids():
+    store = {
+        "idx": list(range(6)),
+        "concept.balancing": [3.0] * 6,
+        "concept.balancing_strategy": ["SAMPLES"] * 6,
+        "concept.path": ["/a", "/a", "/a", "/b", "/b", "/b"],
+        "concept.enabled": [True] * 6,
+    }
+    sorting = _make_variation_sorting(store)
+    groups = {
+        sorting.get_item(0, i, "bucket_group")["bucket_group"]
+        for i in range(sorting.length())
+    }
+    assert groups == {0, 1}  # two concepts -> two stable group ids
+
+
+def test_e2e_variation_sorting_without_tags_is_unchanged():
+    """The emitter is opt-in: with no out names the module advertises and emits
+    exactly what it did before."""
+    n = 10
+    sorting = VariationSorting(
+        names=["idx"],
+        balancing_in_name="concept.balancing",
+        balancing_strategy_in_name="concept.balancing_strategy",
+        variations_group_in_name=["concept.path"],
+        group_enabled_in_name="concept.enabled",
+    )
+    _patch_io(sorting, _variation_store(n, 2.0, "REPEATS"))
+    sorting.current_variation = 0
+    sorting.start(0)
+    assert sorting.get_outputs() == ["idx"]
+    assert sorting.length() == 20  # floor(10 * 2.0)

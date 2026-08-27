@@ -24,7 +24,9 @@ from mgds.util.bucketRebalancing import (
     format_histogram,
     group_effective_rungs,
     nearest_rung,
+    plan_bucket_sample_selection,
     plan_rebalance,
+    realized_bucket_batches,
     select_tier,
 )
 
@@ -604,3 +606,98 @@ def test_effective_rungs_classify_through_the_canonical_ladder():
     effective = group_effective_rungs(rung_resolutions)
     for aspect in (0.25, 0.4, 0.66, 1.0, 1.3, 2.0, 4.0):
         assert effective.classify(aspect) == effective.of_canonical[nearest_rung(aspect)]
+
+
+# --------------------------------------------------------------------------- #
+# plan_bucket_sample_selection -- bucket-aware whole-batch selection
+# --------------------------------------------------------------------------- #
+
+BATCH = 4
+
+
+def _per_bucket_totals(selection):
+    totals = {}
+    for by_bucket in selection.values():
+        for bucket, count in by_bucket.items():
+            totals[bucket] = totals.get(bucket, 0) + count
+    return totals
+
+
+def test_select_take_all_reproduces_drop_last():
+    # budget None ("take all whole batches") == plain drop-last: a 10-image bucket
+    # yields two whole batches (8) and the remainder of 2 is dropped.
+    pops = {"g": {"sq": 10}}
+    sel = plan_bucket_sample_selection(pops, {"g": None}, BATCH)
+    assert sel["g"]["sq"] == 8
+    assert realized_bucket_batches(sel, BATCH) == {"sq": 2}
+
+
+def test_select_excludes_sub_batch_bucket():
+    # a bucket below batch_size can never form a batch -> excluded entirely, never
+    # partially selected.
+    pops = {"g": {"sq": 8, "wide": 3}}
+    sel = plan_bucket_sample_selection(pops, {"g": None}, BATCH)
+    assert sel["g"]["sq"] == 8
+    assert sel["g"]["wide"] == 0
+    assert "wide" not in realized_bucket_batches(sel, BATCH)
+
+
+def test_select_samples_budget_rounds_to_whole_batches():
+    # SAMPLES N=10 from one 100-image bucket -> ~10 rounded to a batch boundary.
+    pops = {"g": {"sq": 100}}
+    sel = plan_bucket_sample_selection(pops, {"g": 10}, BATCH)
+    assert sel["g"]["sq"] % BATCH == 0
+    assert sel["g"]["sq"] == 8  # round(10/4) == 2 batches (banker's rounding)
+    assert sel["g"]["sq"] <= 100
+
+
+def test_select_every_bucket_total_is_batch_multiple():
+    pops = {"g": {"sq": 40, "tall": 24, "wide": 16}}
+    sel = plan_bucket_sample_selection(pops, {"g": 20}, BATCH)
+    for bucket, total in _per_bucket_totals(sel).items():
+        assert total % BATCH == 0, (bucket, total)
+
+
+def test_select_preserves_cross_concept_mixing():
+    # two concepts share the "sq" bucket; the per-bucket global count must be a
+    # whole-batch multiple AND both concepts must contribute (mixing preserved,
+    # not forced concept-homogeneous).
+    pops = {"a": {"sq": 10}, "b": {"sq": 10}}
+    sel = plan_bucket_sample_selection(pops, {"a": None, "b": None}, BATCH)
+    total = sel["a"]["sq"] + sel["b"]["sq"]
+    assert total % BATCH == 0
+    assert total == 20  # 20 // 4 == 5 whole batches, nothing dropped
+    assert sel["a"]["sq"] > 0 and sel["b"]["sq"] > 0
+
+
+def test_select_cross_concept_rescues_shared_bucket():
+    # neither concept alone fills a batch in "wide" (2 + 2), but pooled they make
+    # one whole batch -> the shared bucket is selected. Mixing is what saves it.
+    pops = {"a": {"wide": 2}, "b": {"wide": 2}}
+    sel = plan_bucket_sample_selection(pops, {"a": None, "b": None}, BATCH)
+    assert sel["a"]["wide"] + sel["b"]["wide"] == BATCH
+
+
+def test_select_caps_at_availability():
+    # a generous budget cannot draw more than a bucket holds (floored to batches).
+    pops = {"g": {"sq": 9}}
+    sel = plan_bucket_sample_selection(pops, {"g": 1000}, BATCH)
+    assert sel["g"]["sq"] == 8  # floor(9/4)*4
+
+
+def test_select_is_deterministic_in_its_inputs():
+    """The per-bucket batch *count* must be stable across epochs; only which
+    members are drawn may rotate."""
+    pops = {"a": {"sq": 37, "tall": 19}, "b": {"sq": 11}}
+    budgets = {"a": 24, "b": None}
+    first = plan_bucket_sample_selection(pops, budgets, BATCH)
+    for _ in range(5):
+        assert plan_bucket_sample_selection(pops, budgets, BATCH) == first
+
+
+def test_realized_bucket_batches_sums_steps_per_epoch():
+    pops = {"g": {"sq": 40, "tall": 24}}
+    sel = plan_bucket_sample_selection(pops, {"g": None}, BATCH)
+    batches = realized_bucket_batches(sel, BATCH)
+    assert batches == {"sq": 10, "tall": 6}
+    assert sum(batches.values()) == 16  # steps_per_epoch (micro-batches)
