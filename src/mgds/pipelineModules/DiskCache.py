@@ -3,11 +3,13 @@ import hashlib
 import json
 import math
 import os
+import time
 from typing import Any, Callable
 
 import torch
 from tqdm import tqdm
 
+from mgds.perf_probe import perf
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.SingleVariationRandomAccessPipelineModule import SingleVariationRandomAccessPipelineModule
 
@@ -239,6 +241,11 @@ class DiskCache(
                         f'variation {in_variation + 1}/{variations}, {size} items'
                     )
 
+                    # Guarded at the call site for the same reason as EncodeVAE's hook:
+                    # this fires once per (group, variation) rebuild, not per item, so the
+                    # unconditional cost is already tiny -- but "zero when disabled" should
+                    # be true by construction, not just true in practice.
+                    __cache_t0 = time.perf_counter() if perf.enabled else None
                     with tqdm(total=size, smoothing=0.1, desc=f'caching {self.cache_label}') as bar:
                         def fn(group_index, in_index, in_variation, current_device):
                             #preserve current device for multi-GPU, which is thread-local in torch:
@@ -275,6 +282,11 @@ class DiskCache(
                             bar.update(1)
 
                     torch.save(aggregate_cache, os.path.realpath(os.path.join(cache_dir, 'aggregate.pt')))
+                    if perf.enabled:
+                        perf.cache_variation(
+                            self.cache_label, group_number, in_variation, size,
+                            time.perf_counter() - __cache_t0,
+                        )
 
                     # Read back rather than keeping the in-memory build buffer: the
                     # round-trip is what normalizes every entry onto pipeline.device.
