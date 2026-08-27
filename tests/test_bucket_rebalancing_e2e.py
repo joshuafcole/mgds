@@ -516,9 +516,14 @@ def test_e2e_samples_selection_whole_batches_only_random_access():
     wide_crop = items[32]["crop_resolution"]
     assert by_bucket.get(wide_crop, 0) == 0
     assert 32 not in index_list and 33 not in index_list
-    # the total is batch-aligned and near the budget (rounded to batch boundaries)
+    # the budget is shared between the two viable buckets in proportion to their
+    # populations (20 square : 12 tall of a 16 budget -> 2 batches : 1 batch),
+    # not split evenly between them
     assert len(index_list) % BATCH == 0
-    assert 8 <= len(index_list) <= 24
+    square_crop, tall_crop = items[0]["crop_resolution"], items[20]["crop_resolution"]
+    assert by_bucket[square_crop] == 8
+    assert by_bucket[tall_crop] == 4
+    assert len(index_list) == 12
 
 
 def test_e2e_samples_selection_stable_count_across_epochs():
@@ -711,7 +716,14 @@ def test_e2e_rotate_rotates_the_budget_across_epochs():
     seen = set()
     for variation in range(8):
         module.start(variation)
-        seen.add(_budget_of(module.get_item(variation, 0)["crop_resolution"]))
+        epoch = {
+            _budget_of(module.get_item(variation, i)["crop_resolution"])
+            for i in range(len(resolutions))
+        }
+        # sampling one item per epoch would pass under "split" too, since split
+        # also varies the budget with the variation -- so check the whole epoch
+        assert len(epoch) == 1, f"epoch {variation} used more than one budget: {epoch}"
+        seen |= epoch
     assert seen == {512, 960}, f"the budget did not rotate across epochs: {seen}"
 
 

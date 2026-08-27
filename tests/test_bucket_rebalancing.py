@@ -714,3 +714,18 @@ def test_nearest_rung_resolution_is_the_shared_snap_point():
         for budget in _REGRESSION_BUDGETS:
             assert nearest_rung_resolution(aspect, budget, rung_resolutions) == \
                    rung_resolutions[budget][nearest_rung(aspect)]
+
+
+def test_select_splits_a_budget_in_proportion_to_population():
+    """A SAMPLES budget must be shared across buckets in proportion to how many
+    images each holds, not split evenly between them.
+
+    The looser assertions above (every total is a batch multiple, the total is
+    near the budget) all hold just as well for an even split, so none of them
+    can tell a proportional draw from a uniform one. These numbers can: a bucket
+    with ten times the population must draw ten times as much.
+    """
+    pops = {"g": {"big": 80, "small": 8}}
+    sel = plan_bucket_sample_selection(pops, {"g": 44}, BATCH)
+    assert sel["g"]["big"] == 40   # 44 * 80/88 -> 10 batches
+    assert sel["g"]["small"] == 4  # 44 *  8/88 ->  1 batch
