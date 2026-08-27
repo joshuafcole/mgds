@@ -36,7 +36,7 @@ def _collapse(tolerance: float, resolutions: list[tuple[int, int]]) -> list[tupl
 
 
 def _buckets(tolerance: float) -> list[tuple[int, int]]:
-    resolutions, _ = _module(tolerance)._AspectBucketing__create_automatic_buckets([TARGET_RESOLUTION])
+    resolutions, _, _ = _module(tolerance)._AspectBucketing__create_automatic_buckets([TARGET_RESOLUTION])
     return sorted(resolutions[TARGET_RESOLUTION])
 
 
@@ -56,7 +56,7 @@ def test_default_is_zero_and_changes_no_bucket():
     )
     assert default_module.bucket_aspect_tolerance == 0.0
 
-    unchanged, _ = default_module._AspectBucketing__create_automatic_buckets([TARGET_RESOLUTION])
+    unchanged, _, _ = default_module._AspectBucketing__create_automatic_buckets([TARGET_RESOLUTION])
     assert sorted(unchanged[TARGET_RESOLUTION]) == _buckets(0.0)
 
 

@@ -1,82 +1,90 @@
 from mgds.PipelineModule import PipelineModule
 from mgds.pipelineModuleTypes.SingleVariationRandomAccessPipelineModule import SingleVariationRandomAccessPipelineModule
+from mgds.util.bucketRebalancing import compose_batch_index_list
 
 
 class AspectBatchSorting(
     PipelineModule,
     SingleVariationRandomAccessPipelineModule,
 ):
-    def __init__(self, resolution_in_name: str, names: [str], batch_size: int):
+    def __init__(
+            self,
+            resolution_in_name: str,
+            names: [str],
+            batch_size: int,
+            keep_in_name: str | None = None,
+            repeat_in_name: str | None = None,
+            group_in_name: str | None = None,
+            budget_in_name: str | None = None,
+    ):
         super(AspectBatchSorting, self).__init__()
         self.resolution_in_name = resolution_in_name
         self.names = names
         self.batch_size = batch_size
+        # Optional population-rebalancing tags from AspectBucketing. When unset,
+        # behaviour is identical to before: no skips, no duplication.
+        self.keep_in_name = keep_in_name
+        self.repeat_in_name = repeat_in_name
+        # Optional balancing inputs for bucket-aware whole-batch selection: a
+        # per-item balancing-group id and a per-item sample budget (the SAMPLES
+        # target; a sentinel < 0 means "take all whole batches", i.e. REPEATS or no
+        # subset). When unset, every item is one group with a take-all budget, so
+        # the result is plain per-bucket drop-last.
+        self.group_in_name = group_in_name
+        self.budget_in_name = budget_in_name
 
-        self.bucket_dict = {}
         self.index_list = []
 
     def length(self) -> int:
         return len(self.index_list)
 
     def get_inputs(self) -> list[str]:
-        return [self.resolution_in_name] + self.names
+        inputs = [self.resolution_in_name] + self.names
+        for optional in (self.keep_in_name, self.repeat_in_name, self.group_in_name, self.budget_in_name):
+            if optional is not None:
+                inputs.append(optional)
+        return inputs
 
     def get_outputs(self) -> list[str]:
         return self.names
 
-    def __shuffle(self) -> list[int]:
-        rand = self._get_rand(self.current_variation)
+    def __group_of(self, variation: int, index: int):
+        if self.group_in_name is None:
+            return 0
+        return self._get_previous_item(variation, self.group_in_name, index)
 
-        bucket_dict = {key: value.copy() for (key, value) in self.bucket_dict.items()}
+    def __budget_of(self, variation: int, index: int) -> int | None:
+        if self.budget_in_name is None:
+            return None
+        budget = self._get_previous_item(variation, self.budget_in_name, index)
+        if budget is None or budget < 0:
+            return None
+        return int(budget)
 
-        # generate a shuffled list of batches in the format (resolution, batch index within resolution)
-        batches = []
-        for bucket_key in bucket_dict.keys():
-            batch_count = int(len(bucket_dict[bucket_key]) / self.batch_size)
-            batches.extend((bucket_key, i) for i in range(batch_count))
-        rand.shuffle(batches)
-
-        # for each bucket, generate a shuffled list of samples
-        for bucket_key, bucket in bucket_dict.items():
-            rand.shuffle(bucket)
-
-        # drop images for full buckets
-        for bucket_key in bucket_dict.keys():
-            samples = bucket_dict[bucket_key]
-            samples_to_drop = len(samples) % self.batch_size
-            for i in range(samples_to_drop):
-                # print('dropping sample from bucket ' + str(bucket_key))
-                samples.pop()
-
-        # calculate the order of samples
-        index_list = []
-        for bucket_key, bucket_index in batches:
-            for i in range(bucket_index * self.batch_size, (bucket_index + 1) * self.batch_size):
-                index_list.append(bucket_dict[bucket_key][i])
-
-        # print(bucket_dict)
-        # print(index_list)
-
-        return index_list
-
-    def __sort_resolutions(self, variation: int):
-        resolutions = []
+    def __cells(self, variation: int):
+        """Group the post-tier population into ``(group, bucket) -> [in_index]``
+        cells (drop ``keep=False``, expand ``repeat>1``), and collect each group's
+        sample budget."""
+        cells: dict = {}
+        budgets: dict = {}
         for index in range(self._get_previous_length(self.resolution_in_name)):
-            resolution = self._get_previous_item(self.current_variation, self.resolution_in_name, index)
-
-            resolutions.append(resolution)
-
-        # sort samples into dict of lists, with key = resolution
-        self.bucket_dict = {}
-        for index, resolution in enumerate(resolutions):
-            if resolution not in self.bucket_dict:
-                self.bucket_dict[resolution] = []
-            self.bucket_dict[resolution].append(index)
+            if self.keep_in_name is not None and \
+                    not self._get_previous_item(variation, self.keep_in_name, index):
+                continue
+            bucket = self._get_previous_item(variation, self.resolution_in_name, index)
+            group = self.__group_of(variation, index)
+            if group not in budgets:
+                budgets[group] = self.__budget_of(variation, index)
+            repeat = 1
+            if self.repeat_in_name is not None:
+                repeat = max(1, self._get_previous_item(variation, self.repeat_in_name, index))
+            cell = cells.setdefault((group, bucket), [])
+            cell.extend([index] * repeat)
+        return cells, budgets
 
     def start(self, variation: int):
-        self.__sort_resolutions(variation)
-
-        self.index_list = self.__shuffle()
+        cells, budgets = self.__cells(variation)
+        self.index_list = compose_batch_index_list(cells, budgets, self.batch_size, self._get_rand(variation))
 
     def get_item(self, index: int, requested_name: str = None) -> dict:
         index = self.index_list[index]

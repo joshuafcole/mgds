@@ -27,6 +27,7 @@ class DiskCache(
             variations_group_in_name: str | list[str] | None = None,
             group_enabled_in_name: str | None = None,
             before_cache_fun: Callable[[], None] | None = None,
+            cache_label: str | None = None,
     ):
         super(DiskCache, self).__init__()
         self.cache_dir = cache_dir
@@ -43,6 +44,10 @@ class DiskCache(
         self.group_enabled_in_name = group_enabled_in_name
 
         self.before_cache_fun = (lambda: None) if before_cache_fun is None else before_cache_fun
+        # Names this cache in its progress bar. A pipeline builds several caches
+        # (latents, text embeddings, ...) and an unlabeled 'caching' bar gives no
+        # clue which one is running, or how many are still to come.
+        self.cache_label = cache_label or 'cache'
 
         self.group_variations = {}
         self.group_indices = {}
@@ -116,7 +121,12 @@ class DiskCache(
                 if balancing_strategy == 'REPEATS':
                     group_output_samples[group_key] = int(math.floor(len(group_indices[group_key]) * balancing))
                 if balancing_strategy == 'SAMPLES':
-                    group_output_samples[group_key] = int(balancing)
+                    # Emit the full population so the batch sorter can perform the
+                    # bucket-aware whole-batch SAMPLES draw (see VariationSorting /
+                    # AspectBatchSorting). The per-epoch subset is no longer taken
+                    # here; the cache already stores the full population, so only its
+                    # output windowing changes.
+                    group_output_samples[group_key] = len(group_indices[group_key])
         else:
             first_previous_name = self.split_names[0] if len(self.split_names) > 0 else self.aggregate_names[0]
 
@@ -198,7 +208,8 @@ class DiskCache(
             self.aggregate_cache[group_key] = [None for _ in range(variations)]
 
         before_cache_fun_called = False
-        for group_key in self.group_variations.keys():
+        total_groups = len(self.group_variations)
+        for group_number, group_key in enumerate(self.group_variations.keys(), start=1):
             start_index = self.group_output_samples[group_key] * out_variation
             end_index = self.group_output_samples[group_key] * (out_variation + 1) - 1
 
@@ -222,7 +233,13 @@ class DiskCache(
                     size = len(self.group_indices[group_key])
                     aggregate_cache = [None]*size
 
-                    with tqdm(total=size, smoothing=0.1, desc='caching') as bar:
+                    print(
+                        f'[DiskCache] caching {self.cache_label}: '
+                        f'group {group_number}/{total_groups}, '
+                        f'variation {in_variation + 1}/{variations}, {size} items'
+                    )
+
+                    with tqdm(total=size, smoothing=0.1, desc=f'caching {self.cache_label}') as bar:
                         def fn(group_index, in_index, in_variation, current_device):
                             #preserve current device for multi-GPU, which is thread-local in torch:
                             if torch.cuda.is_available() and current_device is not None:
